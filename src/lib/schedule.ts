@@ -901,6 +901,7 @@ function assignShifts(
           urgent,
           isHoliday,
           holidaysOffByEmp,
+          stretchDay,
         )
         if (!pick) break
         dailyAssignment.set(pick.id, shift)
@@ -1067,6 +1068,7 @@ function pickShiftCandidate(
   urgent: boolean,
   isHoliday: boolean,
   holidaysOffByEmp: Map<string, number>,
+  stretchDayByEmp: Map<string, number>,
 ): Employee | null {
   // Candidatos: empleados con 'work' planeado todavía sin asignar.
   let pool = workEmps.filter(
@@ -1115,6 +1117,14 @@ function pickShiftCandidate(
       const bH = holidaysOffByEmp.get(b.id) ?? 0
       if (aH !== bH) return bH - aH // mayor acumulado primero
     }
+    // Preferir empleados mid-stretch sobre empleados que arrancan ciclo
+    // fresco. Si el especialista de este turno descansa, mejor que lo
+    // cubra alguien que ya viene trabajando y cambia de turno los
+    // últimos días de su ciclo, en vez de condenar a un empleado fresh
+    // a quedar locked en este turno todo su stretch por la regla 12h.
+    const aMid = (stretchDayByEmp.get(a.id) ?? 0) > 0 ? 0 : 1
+    const bMid = (stretchDayByEmp.get(b.id) ?? 0) > 0 ? 0 : 1
+    if (aMid !== bMid) return aMid - bMid // mid-stretch gana a fresh
     const aCont = lastShift.get(a.id) === shift ? 0 : 1
     const bCont = lastShift.get(b.id) === shift ? 0 : 1
     if (aCont !== bCont) return aCont - bCont
