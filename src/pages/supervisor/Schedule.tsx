@@ -237,6 +237,33 @@ export default function SupervisorSchedule() {
           r.end_date >= monthStart,
       )
 
+      // Festivos ya disfrutados en el año en curso (hasta antes del
+      // mes que se está generando) por empleado, sumando entries de
+      // schedules publicados. Se usa para repartir equitativamente los
+      // festivos trabajados entre meses.
+      const year = fromISO(targetMonth).getFullYear()
+      const yearStart = `${year}-01-01`
+      const publishedScheduleIds = new Set(
+        (await db.schedules.list())
+          .filter((s) => s.status === 'published')
+          .map((s) => s.id),
+      )
+      const holidayDatesThisYearBefore = new Set(
+        holidays
+          .filter((h) => h.date >= yearStart && h.date < targetMonth)
+          .map((h) => h.date),
+      )
+      const holidayStatsByEmp: Record<string, number> = {}
+      for (const emp of employees) holidayStatsByEmp[emp.id] = 0
+      for (const en of allEntries) {
+        if (!publishedScheduleIds.has(en.schedule_id)) continue
+        if (!holidayDatesThisYearBefore.has(en.date)) continue
+        if (holidayStatsByEmp[en.employee_id] === undefined) continue
+        const worked = en.shift === 'morning' || en.shift === 'afternoon'
+          || en.shift === 'night' || en.shift === 'partido'
+        if (!worked) holidayStatsByEmp[en.employee_id] += 1
+      }
+
       // Run the generator once per category so each one uses its own
       // coverage config (M/T/N/P). Merge the resulting entries. When
       // the user scoped the view to a single category, only that one
@@ -263,6 +290,7 @@ export default function SupervisorSchedule() {
           coverageOverrides: catOverrides,
           convention: settings.convention,
           workingDays: cat.working_days ?? 'all',
+          holidayStatsByEmp,
         })
         generatedEntries.push(...result.entries)
         allViolations.push(...result.violations)

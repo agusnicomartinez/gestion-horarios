@@ -85,6 +85,12 @@ export interface GenerateInput {
    *  la categoría y se saltean las reglas de ciclos, descansos y finde
    *  libre obligatorio del convenio (la regla de 12 h se mantiene). */
   workingDays?: WorkingDaysPattern
+  /** Festivos ya disfrutados por cada empleado en lo que va del año
+   *  (a inicio del mes que se está generando). Se usa para repartir
+   *  equitativamente los festivos trabajados — en días festivos el
+   *  algoritmo prioriza poner a trabajar a quienes más disfrutaron, y
+   *  evita over-cover para no obligar a todos a trabajar. */
+  holidayStatsByEmp?: Record<string, number>
 }
 
 const DEFAULT_COVERAGE = {
@@ -97,6 +103,10 @@ const DEFAULT_COVERAGE = {
 export interface GenerateOutput {
   entries: Omit<ScheduleEntry, 'id' | 'schedule_id'>[]
   violations: Violation[]
+  /** Festivos disfrutados por cada empleado en este mes (incluye todos
+   *  los que no trabajaron un día festivo, cualquiera sea la razón).
+   *  El llamador lo suma al acumulado anual persistido al publicar. */
+  holidaysOffThisMonth: Record<string, number>
 }
 
 export interface Violation {
@@ -780,12 +790,16 @@ interface ShiftAssignmentResult {
   violations: Violation[]
   /** Por empleado: stats finales para el control de horas anuales. */
   workCounts: Map<string, number>
+  /** Festivos disfrutados en este mes por empleado. */
+  holidaysOffThisMonth: Map<string, number>
 }
 
 function assignShifts(
   ctx: PlanContext,
   employees: Employee[],
   approvedRequests: DayRequest[],
+  holidaySet: Set<string>,
+  holidayStatsByEmp: Record<string, number>,
 ): ShiftAssignmentResult {
   const entries: Omit<ScheduleEntry, 'id' | 'schedule_id'>[] = []
   const violations: Violation[] = []
@@ -820,9 +834,17 @@ function assignShifts(
       weekendOffSeen.set(e.id, true)
     }
   }
+  // Mapa dinámico de festivos disfrutados: arranca con el acumulado anual
+  // y se incrementa dentro de este mes a medida que cada empleado cierra
+  // un día festivo sin trabajar.
+  const holidaysOffByEmp = new Map<string, number>()
+  for (const e of employees) {
+    holidaysOffByEmp.set(e.id, holidayStatsByEmp[e.id] ?? 0)
+  }
 
   for (let d = 0; d < ctx.daysISO.length; d++) {
     const dISO = ctx.daysISO[d]
+    const isHoliday = holidaySet.has(dISO)
     const dailyAssignment = new Map<string, Shift>()
     const dailyAssignmentSource = new Map<string, 'auto' | 'request'>()
 
@@ -877,6 +899,8 @@ function assignShifts(
           totalByShift,
           ctx.convention,
           urgent,
+          isHoliday,
+          holidaysOffByEmp,
         )
         if (!pick) break
         dailyAssignment.set(pick.id, shift)
@@ -959,6 +983,11 @@ function assignShifts(
         shift: final,
         source: src,
       })
+      // Festivo disfrutado: cualquier día festivo donde el empleado no
+      // trabaja (off, rest, vacaciones, finde libre, personal, baja).
+      if (isHoliday && !isWorkShift(final)) {
+        holidaysOffByEmp.set(e.id, (holidaysOffByEmp.get(e.id) ?? 0) + 1)
+      }
       if (isWorkShift(final)) {
         workCounts.set(e.id, (workCounts.get(e.id) ?? 0) + 1)
         const tot = totalByShift.get(e.id)!
@@ -1005,7 +1034,15 @@ function assignShifts(
     }
   }
 
-  return { entries, violations, workCounts }
+  // El output es sólo lo acumulado dentro de este mes (restamos el
+  // acumulado anual que vino como input para que el caller lo sume).
+  const holidaysOffThisMonth = new Map<string, number>()
+  for (const e of employees) {
+    const total = holidaysOffByEmp.get(e.id) ?? 0
+    const carryIn = holidayStatsByEmp[e.id] ?? 0
+    holidaysOffThisMonth.set(e.id, total - carryIn)
+  }
+  return { entries, violations, workCounts, holidaysOffThisMonth }
 }
 
 function shiftLabel(s: WorkShift): string {
@@ -1028,6 +1065,8 @@ function pickShiftCandidate(
   totalByShift: Map<string, Record<WorkShift, number>>,
   convention: ConventionSettings,
   urgent: boolean,
+  isHoliday: boolean,
+  holidaysOffByEmp: Map<string, number>,
 ): Employee | null {
   // Candidatos: empleados con 'work' planeado todavía sin asignar.
   let pool = workEmps.filter(
@@ -1068,6 +1107,14 @@ function pickShiftCandidate(
     const aS = (a.shifts ?? ['morning', 'afternoon']).length === 1 ? 0 : 1
     const bS = (b.shifts ?? ['morning', 'afternoon']).length === 1 ? 0 : 1
     if (aS !== bS) return aS - bS // especialista del turno gana
+    if (isHoliday) {
+      // En festivos: trabaja primero el que MÁS festivos disfrutó en el
+      // año, para que los que menos disfrutaron puedan descansar. Esto
+      // va por encima de continuidad y balance de turnos.
+      const aH = holidaysOffByEmp.get(a.id) ?? 0
+      const bH = holidaysOffByEmp.get(b.id) ?? 0
+      if (aH !== bH) return bH - aH // mayor acumulado primero
+    }
     const aCont = lastShift.get(a.id) === shift ? 0 : 1
     const bCont = lastShift.get(b.id) === shift ? 0 : 1
     if (aCont !== bCont) return aCont - bCont
@@ -1094,6 +1141,15 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
   const days = eachDayInMonth(monthDate)
   const daysISO = days.map(toISO)
   const N = days.length
+
+  // Set de fechas festivas del mes para lookup O(1).
+  const holidaySet = new Set<string>()
+  for (const h of input.holidays ?? []) {
+    if (h.date >= daysISO[0] && h.date <= daysISO[N - 1]) {
+      holidaySet.add(h.date)
+    }
+  }
+  const holidayStatsByEmp = input.holidayStatsByEmp ?? {}
 
   // ¿Es un día laborable para el patrón? dow: 0=dom,1=lun,...,6=sáb.
   const isWorkingDow = (dow: number): boolean => {
@@ -1125,6 +1181,23 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
           maxTotal: 0,
         }
       }
+    }
+  }
+  // En categorías 'all', los festivos se reparten limitando la cobertura
+  // al mínimo (max = min) para que no todos trabajen por over-cover y
+  // efectivamente algún empleado pueda disfrutar el festivo. Los picos
+  // de demanda (CoverageOverride) ya elevan el min para fechas de alta
+  // ocupación, así que esta regla respeta sus valores.
+  if (!isRestricted) {
+    for (let d = 0; d < N; d++) {
+      if (!holidaySet.has(daysISO[d])) continue
+      const dd = demand[d]
+      let newMaxTotal = 0
+      for (const s of ['morning', 'afternoon', 'night', 'partido'] as const) {
+        dd[s] = { min: dd[s].min, max: dd[s].min }
+        newMaxTotal += dd[s].min
+      }
+      dd.maxTotal = newMaxTotal
     }
   }
   const weekends = findWeekends(days)
@@ -1191,7 +1264,13 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
       weekendIdx: new Map(),
       carry,
     }
-    const phase3R = assignShifts(ctxR, input.employees, input.approvedRequests)
+    const phase3R = assignShifts(
+      ctxR,
+      input.employees,
+      input.approvedRequests,
+      holidaySet,
+      holidayStatsByEmp,
+    )
     // Filtrar violations que no aplican a categorías restringidas:
     // los ciclos / finde libre obligatorio / budget no aplican acá.
     const filtered = phase3R.violations.filter(
@@ -1200,9 +1279,12 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
         v.kind !== 'over-max-rest' &&
         v.kind !== 'no-weekend-rest',
     )
+    const holidaysOffR: Record<string, number> = {}
+    for (const [k, v] of phase3R.holidaysOffThisMonth) holidaysOffR[k] = v
     return {
       entries: phase3R.entries,
       violations: [...violations, ...filtered],
+      holidaysOffThisMonth: holidaysOffR,
     }
   }
 
@@ -1327,7 +1409,13 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
 
 
   // Fase 3: asignación de turno
-  const phase3 = assignShifts(ctx, input.employees, input.approvedRequests)
+  const phase3 = assignShifts(
+    ctx,
+    input.employees,
+    input.approvedRequests,
+    holidaySet,
+    holidayStatsByEmp,
+  )
   violations.push(...phase3.violations)
 
   // Control de horas anuales (warning blando)
@@ -1392,7 +1480,9 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
     }
   }
 
-  return { entries: phase3.entries, violations }
+  const holidaysOff: Record<string, number> = {}
+  for (const [k, v] of phase3.holidaysOffThisMonth) holidaysOff[k] = v
+  return { entries: phase3.entries, violations, holidaysOffThisMonth: holidaysOff }
 }
 
 export function carryOverFromEntries(
