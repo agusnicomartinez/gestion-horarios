@@ -477,10 +477,26 @@ function generatePersonalPlan(
       decision = 'rest'
       delayLeft -= 1
     } else if (restDay >= IDEAL_REST) {
-      // Lookahead: sólo iniciar el stretch si los próximos
-      // `min_consecutive_work_days` días están libres de fixed-off,
-      // para no terminar con un ciclo corto que viole MIN_STRETCH.
-      if (canStartStretch(fixed, d, convention.min_consecutive_work_days)) {
+      // Lookahead doble:
+      //  (a) si decidir rest acá acumularía más que max_rest contando
+      //      los fixed-off (weekend-off / off-request) inmediatos, mejor
+      //      trabajar aunque el stretch inicial sea corto. max_rest es
+      //      más crítico que min_cycle (misma categoría de regla dura
+      //      pero más costoso de recuperar).
+      //  (b) si no, sólo iniciar el stretch si los próximos
+      //      min_consecutive_work_days días están libres de fixed-off,
+      //      para no terminar con un ciclo corto.
+      let futureRest = restDay + 1
+      for (let k = d + 1; k < N; k++) {
+        if (fixed[k] === 'weekend-off' || fixed[k] === 'off-request') {
+          futureRest += 1
+        } else {
+          break
+        }
+      }
+      if (futureRest > maxR) {
+        decision = 'work'
+      } else if (canStartStretch(fixed, d, convention.min_consecutive_work_days)) {
         decision = 'work'
       } else {
         decision = 'rest'
@@ -724,11 +740,6 @@ function validatePlan(
   for (let d = 0; d < plan.length; d++) {
     const state = plan[d]
     if (state === 'work') {
-      const minR =
-        lastStretchLen >= convention.max_consecutive_work_days
-          ? convention.rest_after_max_stretch
-          : convention.min_rest_days
-      if (stretchDay === 0 && restDay < minR) return false
       const maxS =
         lastStretchLen >= convention.max_consecutive_work_days
           ? Math.min(STRETCH_AFTER_FULL, convention.max_consecutive_work_days)
@@ -737,12 +748,12 @@ function validatePlan(
       stretchDay = stretchDay >= 1 ? stretchDay + 1 : 1
       restDay = 0
     } else {
-      // Para REST algorítmico aplicamos ambas reglas. Para off-request y
-      // weekend-off (forzados) sólo actualizamos contadores.
+      // Sólo rechazamos max_rest para rest algorítmico. El short-stretch
+      // (romper min_cycle) se emite como violación aparte pero el plan
+      // sigue siendo preferible a violar max_rest (ver generatePersonalPlan
+      // lookahead). Para off-request y weekend-off sólo actualizamos
+      // contadores sin chequear.
       if (state === 'rest') {
-        if (stretchDay >= 1 && stretchDay < convention.min_consecutive_work_days) {
-          return false
-        }
         const maxR =
           lastStretchLen >= convention.max_consecutive_work_days
             ? convention.rest_after_max_stretch
