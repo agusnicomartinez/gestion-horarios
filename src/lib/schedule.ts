@@ -872,6 +872,7 @@ function assignShifts(
           workEmps,
           employees,
           dailyAssignment,
+          dailyAssignmentSource,
           lastShift,
           totalByShift,
           ctx.convention,
@@ -1022,6 +1023,7 @@ function pickShiftCandidate(
   workEmps: Employee[],
   allEmployees: Employee[],
   dailyAssignment: Map<string, Shift>,
+  dailyAssignmentSource: Map<string, 'auto' | 'request'>,
   lastShift: Map<string, Shift>,
   totalByShift: Map<string, Record<WorkShift, number>>,
   convention: ConventionSettings,
@@ -1040,10 +1042,17 @@ function pickShiftCandidate(
     ),
   )
   if (pool.length === 0 && urgent) {
-    // Tirar de un 'rest' planeado que cumpla reglas duras.
-    pool = allEmployees.filter(
-      (e) => !dailyAssignment.has(e.id) && shiftAllowed(e, shift),
-    )
+    // Tirar de un 'rest' planeado (ya marcado como 'off' auto en el paso 1)
+    // que cumpla reglas duras. No tocar off-request real (source='request')
+    // ni empleados ya asignados a otro turno.
+    pool = allEmployees.filter((e) => {
+      const curr = dailyAssignment.get(e.id)
+      if (curr !== undefined) {
+        if (curr !== 'off') return false
+        if (dailyAssignmentSource.get(e.id) !== 'auto') return false
+      }
+      return shiftAllowed(e, shift)
+    })
     pool = pool.filter((e) =>
       canTransition(
         lastShift.get(e.id) ?? 'off',
