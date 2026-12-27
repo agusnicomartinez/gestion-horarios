@@ -493,13 +493,40 @@ export default function SupervisorSchedule() {
               )
             })}
           </select>
-          <input
-            type="month"
-            value={targetMonth.slice(0, 7)}
+          <select
+            value={targetMonth.slice(5, 7)}
             onChange={(e) => {
-              if (!e.target.value) return
-              setTargetMonth(`${e.target.value}-01`)
+              setTargetMonth(`${targetMonth.slice(0, 4)}-${e.target.value}-01`)
             }}
+          >
+            {[
+              ['01', 'Enero'],
+              ['02', 'Febrero'],
+              ['03', 'Marzo'],
+              ['04', 'Abril'],
+              ['05', 'Mayo'],
+              ['06', 'Junio'],
+              ['07', 'Julio'],
+              ['08', 'Agosto'],
+              ['09', 'Septiembre'],
+              ['10', 'Octubre'],
+              ['11', 'Noviembre'],
+              ['12', 'Diciembre'],
+            ].map(([v, l]) => (
+              <option key={v} value={v}>{l}</option>
+            ))}
+          </select>
+          <input
+            type="number"
+            min={2000}
+            max={2100}
+            step={1}
+            value={targetMonth.slice(0, 4)}
+            onChange={(e) => {
+              const y = (e.target.value || '').padStart(4, '0')
+              setTargetMonth(`${y}-${targetMonth.slice(5, 7)}-01`)
+            }}
+            style={{ width: 90 }}
           />
         </div>
       </header>
