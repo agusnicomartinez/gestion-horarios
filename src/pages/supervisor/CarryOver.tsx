@@ -174,14 +174,43 @@ export default function CarryOver() {
       <div className="card form" style={{ marginBottom: 16 }}>
         <label>
           Mes del que vas a cargar los últimos {DAYS_TO_LOAD} días
-          <input
-            type="month"
-            value={monthISO.slice(0, 7)}
-            onChange={(e) => {
-              const [y, m] = e.target.value.split('-')
-              setMonthISO(`${y}-${m}-01`)
-            }}
-          />
+          <div style={{ display: 'flex', gap: 8 }}>
+            <select
+              value={monthISO.slice(5, 7)}
+              onChange={(e) => {
+                setMonthISO(`${monthISO.slice(0, 4)}-${e.target.value}-01`)
+              }}
+            >
+              {[
+                ['01', 'Enero'],
+                ['02', 'Febrero'],
+                ['03', 'Marzo'],
+                ['04', 'Abril'],
+                ['05', 'Mayo'],
+                ['06', 'Junio'],
+                ['07', 'Julio'],
+                ['08', 'Agosto'],
+                ['09', 'Septiembre'],
+                ['10', 'Octubre'],
+                ['11', 'Noviembre'],
+                ['12', 'Diciembre'],
+              ].map(([v, l]) => (
+                <option key={v} value={v}>{l}</option>
+              ))}
+            </select>
+            <input
+              type="number"
+              min={2000}
+              max={2100}
+              step={1}
+              value={monthISO.slice(0, 4)}
+              onChange={(e) => {
+                const y = e.target.value.padStart(4, '0')
+                setMonthISO(`${y}-${monthISO.slice(5, 7)}-01`)
+              }}
+              style={{ width: 90 }}
+            />
+          </div>
           <span className="muted small">
             Ejemplo: si vas a arrancar generando enero 2027, acá elegí
             diciembre 2026.
