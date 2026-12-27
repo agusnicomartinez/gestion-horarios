@@ -264,6 +264,42 @@ export default function SupervisorSchedule() {
         if (!worked) holidayStatsByEmp[en.employee_id] += 1
       }
 
+      // Festivos anuales que a cada empleado todavía le quedan por tomar.
+      // Base: settings.holiday_days_per_year. Descuentos: F ya asignados
+      // en schedules publicados del año (excluyendo el mes a generar) +
+      // F aprobados como request para cualquier fecha del año. El
+      // algoritmo puede usar este colchón para evitar violar reglas
+      // duras (max_rest / short-stretch).
+      const yearEnd = `${year}-12-31`
+      const holidaysUsedByEmp: Record<string, number> = {}
+      for (const emp of employees) holidaysUsedByEmp[emp.id] = 0
+      for (const en of allEntries) {
+        if (!publishedScheduleIds.has(en.schedule_id)) continue
+        if (en.date < yearStart || en.date > yearEnd) continue
+        if (en.date >= monthStart && en.date <= monthEnd) continue
+        if (holidaysUsedByEmp[en.employee_id] === undefined) continue
+        if (en.shift === 'holiday') holidaysUsedByEmp[en.employee_id] += 1
+      }
+      for (const r of requests) {
+        if (holidaysUsedByEmp[r.employee_id] === undefined) continue
+        if (r.status !== 'approved' && r.status !== 'pending') continue
+        if (r.type !== 'holiday') continue
+        if (!r.start_date.startsWith(`${year}-`)) continue
+        // Evitar doble contar el mes actual (ya está en allEntries si
+        // hay un schedule publicado de este mes; si no, el request va
+        // al algoritmo como off-request y no consume budget).
+        if (r.start_date >= monthStart && r.end_date <= monthEnd) continue
+        const days = (new Date(r.end_date).getTime() - new Date(r.start_date).getTime()) / 86400000 + 1
+        holidaysUsedByEmp[r.employee_id] += Math.max(0, Math.floor(days))
+      }
+      const holidaysBudgetByEmp: Record<string, number> = {}
+      for (const emp of employees) {
+        holidaysBudgetByEmp[emp.id] = Math.max(
+          0,
+          settings.holiday_days_per_year - (holidaysUsedByEmp[emp.id] ?? 0),
+        )
+      }
+
       // Run the generator once per category so each one uses its own
       // coverage config (M/T/N/P). Merge the resulting entries. When
       // the user scoped the view to a single category, only that one
@@ -291,6 +327,7 @@ export default function SupervisorSchedule() {
           convention: settings.convention,
           workingDays: cat.working_days ?? 'all',
           holidayStatsByEmp,
+          holidaysBudgetByEmp,
         })
         generatedEntries.push(...result.entries)
         allViolations.push(...result.violations)

@@ -91,6 +91,13 @@ export interface GenerateInput {
    *  algoritmo prioriza poner a trabajar a quienes más disfrutaron, y
    *  evita over-cover para no obligar a todos a trabajar. */
   holidayStatsByEmp?: Record<string, number>
+  /** Festivos anuales que a cada empleado aún le quedan por tomar
+   *  (= total anual configurado − F ya asignados en lo que va del año).
+   *  Si > 0, el algoritmo puede asignar F sintético para evitar un
+   *  short-stretch o max-rest violation que no se podría salvar de
+   *  otra forma. Cuenta como día off pagado y no suma al conteo de
+   *  rest consecutivo. */
+  holidaysBudgetByEmp?: Record<string, number>
 }
 
 const DEFAULT_COVERAGE = {
@@ -123,7 +130,7 @@ export interface Violation {
   employeeId?: string
 }
 
-type PlanState = 'work' | 'rest' | 'off-request' | 'weekend-off'
+type PlanState = 'work' | 'rest' | 'off-request' | 'weekend-off' | 'holiday-synthetic'
 
 interface CarryStats {
   /** Días consecutivos trabajados al cierre del mes previo (0 si vino off). */
@@ -432,6 +439,7 @@ function generatePersonalPlan(
   convention: ConventionSettings,
   delayDays: number,
   firstStretchCap: number = IDEAL_STRETCH,
+  holidaysAvailable: number = 0,
 ): PlanState[] {
   const N = fixed.length
   const plan: PlanState[] = new Array(N)
@@ -440,6 +448,7 @@ function generatePersonalPlan(
   let lastStretchLen = carry.lastStretchLength
   let delayLeft = stretchDay > 0 ? 0 : delayDays
   let isFirstStretch = carry.stretchDay === 0
+  let holidaysUsed = 0
   void emp
 
   for (let d = 0; d < N; d++) {
@@ -484,7 +493,7 @@ function generatePersonalPlan(
       if (futureRest > maxR) restWouldOverflow = true
     }
 
-    let decision: 'work' | 'rest'
+    let decision: 'work' | 'rest' | 'holiday-synthetic'
     if (stretchDay >= maxS) {
       decision = 'rest'
     } else if (stretchDay >= 1 && stretchDay < convention.min_consecutive_work_days) {
@@ -492,7 +501,18 @@ function generatePersonalPlan(
     } else if (stretchDay === 0 && restDay < minR) {
       decision = 'rest'
     } else if (restWouldOverflow) {
-      decision = 'work'
+      // Si el empleado tiene festivos anuales disponibles, los usamos
+      // como colchón: F es un día no trabajado igual que vacaciones
+      // pero NO suma al conteo de rest consecutivo de la regla max_rest.
+      // Efectivamente resetea el contador. Así el algoritmo puede dar
+      // F en lugar de forzar un work que terminaría en short-stretch.
+      // Si no hay budget, fallback a trabajar.
+      if (holidaysAvailable - holidaysUsed > 0) {
+        decision = 'holiday-synthetic'
+        holidaysUsed += 1
+      } else {
+        decision = 'work'
+      }
     } else if (stretchDay === 0 && restDay >= maxR) {
       // Forzado a empezar aunque luego rompa stretch — el max rest gana.
       decision = 'work'
@@ -521,11 +541,22 @@ function generatePersonalPlan(
     if (decision === 'work') {
       stretchDay = stretchDay >= 1 ? stretchDay + 1 : 1
       restDay = 0
+    } else if (decision === 'holiday-synthetic') {
+      // Festivo sintético: es un día no trabajado (igual que vacaciones)
+      // pero NO cuenta para la regla de max_rest consecutivo. Corta el
+      // stretch como un rest normal pero resetea el contador de rest,
+      // permitiendo que el empleado "siga" como si no hubiese acumulado
+      // descanso.
+      if (stretchDay > 0) {
+        lastStretchLen = stretchDay
+        stretchDay = 0
+        isFirstStretch = false
+      }
+      restDay = 0
     } else {
       if (stretchDay > 0) {
         lastStretchLen = stretchDay
         stretchDay = 0
-        // El primer ciclo ya terminó; a partir de acá se aplica IDEAL_STRETCH.
         isFirstStretch = false
       }
       restDay += 1
@@ -553,6 +584,7 @@ function planScore(
   plan: PlanState[],
   workCountSoFar: number[],
   demand: DailyDemand[],
+  convention?: ConventionSettings,
 ): number {
   let score = 0
   for (let d = 0; d < plan.length; d++) {
@@ -571,11 +603,35 @@ function planScore(
       score += (work - demand[d].minTotal) * 1
     }
   }
+  // Penalizar short-stretch del propio plan (ciclos < min_consecutive_work_days).
+  // Cuenta cada run de work consecutivo que termina corto. Peso alto para
+  // dominar sobre over-cover y disuadir planes que generen avisos.
+  if (convention) {
+    const minCycle = convention.min_consecutive_work_days
+    const addShort = (run: number) => {
+      if (run > 0 && run < minCycle) {
+        score += (minCycle - run) * 500
+      }
+    }
+    let run = 0
+    for (let d = 0; d < plan.length; d++) {
+      if (planIsWork(plan[d])) {
+        run += 1
+      } else {
+        addShort(run)
+        run = 0
+      }
+    }
+    addShort(run)
+  }
   return score
 }
 
 /** Asigna findes libres sintéticos garantizando capacidad. Cuando no
- *  alcanza, prioriza dar finde a tantos empleados como sea posible. */
+ *  alcanza, prioriza dar finde a tantos empleados como sea posible.
+ *  Además, prefiere findes que no fuercen short-stretch al inicio o fin
+ *  del mes dado el carry-over del empleado (opción "mover weekend-off
+ *  para evitar choque"). */
 function assignWeekendOffs(
   employees: Employee[],
   weekends: Weekend[],
@@ -583,6 +639,8 @@ function assignWeekendOffs(
   daysISO: string[],
   demand: DailyDemand[],
   availability: number[],
+  carry: Map<string, CarryStats>,
+  convention: ConventionSettings,
 ): { weekendIdx: Map<string, number>; synthetic: DayRequest[]; missing: Employee[] } {
   const weekendIdx = new Map<string, number>()
   const synthetic: DayRequest[] = []
@@ -590,6 +648,7 @@ function assignWeekendOffs(
   if (weekends.length === 0) {
     return { weekendIdx, synthetic, missing: employees.slice() }
   }
+  const N = daysISO.length
 
   const need = employees.filter(
     (e) => !hasFullWeekendOffByRequest(e.id, weekends, approvedRequests),
@@ -614,13 +673,39 @@ function assignWeekendOffs(
     return sa - sb
   })
 
+  // Un finde w es "peligroso" para un empleado si forzaría short-stretch
+  // o max-rest violation al inicio/fin del mes. Lo evitamos salvo que
+  // no haya otra opción. Heurística:
+  //   - Para empleados fresh (no mid-stretch): el primer stretch del mes
+  //     necesita ≥ min_consecutive_work_days días antes del finde Y ≥
+  //     min_consecutive_work_days después del finde. Si satIdx <
+  //     min_cycle o (N-1-sunIdx) < min_cycle, es peligroso.
+  //   - Para empleados mid-stretch (vienen trabajando): no se evalúa —
+  //     cualquier finde les sirve porque ya están en un ciclo en curso.
+  const minCycle = convention.min_consecutive_work_days
+  const dangerous = (emp: Employee, w: Weekend): boolean => {
+    const c = carry.get(emp.id)
+    if (!c) return false
+    if (c.stretchDay > 0) return false // mid-stretch: cualquier finde OK
+    if (w.satIdx < minCycle) return true // muy cerca del inicio
+    if (N - 1 - w.sunIdx < minCycle) return true // muy cerca del fin
+    return false
+  }
+
   const perWeekend: number[] = weekends.map(() => 0)
-  for (const e of ordered) {
+  const pickBest = (emp: Employee, allowDangerous: boolean): number => {
     let bestIdx = -1
     for (let i = 0; i < weekends.length; i++) {
       if (perWeekend[i] >= weekendCapacity[i]) continue
+      if (!allowDangerous && dangerous(emp, weekends[i])) continue
       if (bestIdx === -1 || perWeekend[i] < perWeekend[bestIdx]) bestIdx = i
     }
+    return bestIdx
+  }
+  for (const e of ordered) {
+    // 1ra pasada: sólo findes "seguros". 2da pasada: aceptar peligrosos.
+    let bestIdx = pickBest(e, false)
+    if (bestIdx === -1) bestIdx = pickBest(e, true)
     if (bestIdx === -1) {
       missing.push(e)
       continue
@@ -775,7 +860,14 @@ function validatePlan(
         lastStretchLen = stretchDay
         stretchDay = 0
       }
-      restDay += 1
+      // holiday-synthetic NO suma a restDay y además resetea el
+      // contador: es un día pago especial que interrumpe la secuencia
+      // de rest para fines de max_rest.
+      if (state === 'holiday-synthetic') {
+        restDay = 0
+      } else {
+        restDay += 1
+      }
     }
   }
   return true
@@ -848,7 +940,8 @@ function assignShifts(
     const dailyAssignment = new Map<string, Shift>()
     const dailyAssignmentSource = new Map<string, 'auto' | 'request'>()
 
-    // 1. Aplicar off-request reales y weekend-off sintéticos.
+    // 1. Aplicar off-request reales, weekend-off sintéticos y festivos
+    // sintéticos (colchón para evitar violar reglas duras).
     for (const e of employees) {
       const plan = ctx.plans.get(e.id)!
       const state = plan[d]
@@ -863,6 +956,9 @@ function assignShifts(
         }
       } else if (state === 'weekend-off') {
         dailyAssignment.set(e.id, 'off')
+        dailyAssignmentSource.set(e.id, 'auto')
+      } else if (state === 'holiday-synthetic') {
+        dailyAssignment.set(e.id, 'holiday')
         dailyAssignmentSource.set(e.id, 'auto')
       } else if (state === 'rest') {
         dailyAssignment.set(e.id, 'off')
@@ -1002,11 +1098,13 @@ function assignShifts(
       } else {
         const sd = stretchDay.get(e.id) ?? 0
         if (sd > 0 && sd < ctx.convention.min_consecutive_work_days) {
-          // Sólo violation si NO fue causado por un off forzado
-          // (request real del empleado o weekend-off algorítmico).
+          // Sólo saltamos el aviso si el rest viene de un off-request
+          // real del empleado (vacación aprobada, baja, etc.) — no es
+          // "culpa" del algoritmo. El weekend-off sintético SÍ lo emite
+          // porque es decisión del algoritmo y visualizarlo ayuda a
+          // detectar que hay que mover el finde.
           const planState = ctx.plans.get(e.id)![d]
-          const forced =
-            planState === 'off-request' || planState === 'weekend-off'
+          const forced = planState === 'off-request'
           if (!forced) {
             violations.push({
               date: dISO,
@@ -1306,6 +1404,8 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
     daysISO,
     demand,
     availability,
+    carry,
+    convention,
   )
   for (const e of missing) {
     if (convention.require_full_weekend_off_monthly) {
@@ -1379,6 +1479,7 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
     ) {
       firstStretchCaps.push(s)
     }
+    const empHolidayBudget = input.holidaysBudgetByEmp?.[e.id] ?? 0
     for (const delay of delayOptions) {
       // No agregar tanto delay que el consecutiveOff inicial supere el
       // max permitido (regla dura).
@@ -1388,9 +1489,9 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
           : convention.max_rest_days
       if (baseCarry.consecutiveOff + delay > maxR) continue
       for (const cap of firstStretchCaps) {
-        const plan = generatePersonalPlan(e, baseCarry, fixed, convention, delay, cap)
+        const plan = generatePersonalPlan(e, baseCarry, fixed, convention, delay, cap, empHolidayBudget)
         if (!validatePlan(plan, baseCarry, convention)) continue
-        const sc = planScore(plan, workCountSoFar, demand)
+        const sc = planScore(plan, workCountSoFar, demand, convention)
         if (sc < bestScore) {
           bestScore = sc
           bestPlan = plan
@@ -1398,7 +1499,7 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
       }
     }
     if (!bestPlan) {
-      bestPlan = generatePersonalPlan(e, baseCarry, fixed, convention, 0)
+      bestPlan = generatePersonalPlan(e, baseCarry, fixed, convention, 0, IDEAL_STRETCH, empHolidayBudget)
     }
     plans.set(e.id, bestPlan)
     for (let d = 0; d < N; d++) if (planIsWork(bestPlan[d])) workCountSoFar[d]++
@@ -1475,6 +1576,14 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
         if (stretchRun > 0) {
           lastStretchLen = stretchRun
           stretchRun = 0
+        }
+        // Holiday (F): día no trabajado pero NO cuenta para max_rest
+        // (igual que vacaciones no suma, con la particularidad de que
+        // además resetea el contador para que un F "en medio" interrumpa
+        // la secuencia). Vale para request y auto.
+        if (x.shift === 'holiday') {
+          restRun = 0
+          continue
         }
         restRun += 1
         const myMax = maxRForCarry(lastStretchLen)
