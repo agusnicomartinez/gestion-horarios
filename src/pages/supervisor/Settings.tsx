@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react'
+import { Link } from 'react-router-dom'
 import { db, DEFAULT_CONVENTION } from '../../lib/db'
 import type {
   Category,
@@ -508,6 +509,20 @@ export default function Settings() {
             </li>
           ))}
         </ul>
+      </div>
+
+      <div className="card">
+        <h2>Carga inicial / Carry-over</h2>
+        <p className="muted small">
+          Antes de generar el primer cronograma con la app, cargá los últimos
+          10 días del mes previo para cada empleado. El algoritmo los usa
+          para continuar los ciclos y descansos sin violar el convenio.
+        </p>
+        <div className="actions">
+          <Link to="/supervisor/carryover">
+            <button type="button">Cargar carry-over</button>
+          </Link>
+        </div>
       </div>
     </section>
   )
