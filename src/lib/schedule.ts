@@ -456,6 +456,24 @@ function generatePersonalPlan(
         ? Math.min(STRETCH_AFTER_FULL, convention.max_consecutive_work_days)
         : convention.max_consecutive_work_days
 
+    // Lookahead global: si descansar hoy acumularía más que max_rest
+    // contando los fixed-off (weekend-off / off-request) inmediatos,
+    // trabajar hoy aunque el stretch resulte corto o el delay quede
+    // pendiente. Esta regla domina sobre delay, IDEAL_REST y
+    // canStartStretch — max_rest es la más costosa de recuperar.
+    let restWouldOverflow = false
+    if (stretchDay === 0 && restDay >= minR) {
+      let futureRest = restDay + 1
+      for (let k = d + 1; k < N; k++) {
+        if (fixed[k] === 'weekend-off' || fixed[k] === 'off-request') {
+          futureRest += 1
+        } else {
+          break
+        }
+      }
+      if (futureRest > maxR) restWouldOverflow = true
+    }
+
     let decision: 'work' | 'rest'
     if (stretchDay >= maxS) {
       decision = 'rest'
@@ -463,6 +481,8 @@ function generatePersonalPlan(
       decision = 'work'
     } else if (stretchDay === 0 && restDay < minR) {
       decision = 'rest'
+    } else if (restWouldOverflow) {
+      decision = 'work'
     } else if (stretchDay === 0 && restDay >= maxR) {
       // Forzado a empezar aunque luego rompa stretch — el max rest gana.
       decision = 'work'
@@ -477,26 +497,7 @@ function generatePersonalPlan(
       decision = 'rest'
       delayLeft -= 1
     } else if (restDay >= IDEAL_REST) {
-      // Lookahead doble:
-      //  (a) si decidir rest acá acumularía más que max_rest contando
-      //      los fixed-off (weekend-off / off-request) inmediatos, mejor
-      //      trabajar aunque el stretch inicial sea corto. max_rest es
-      //      más crítico que min_cycle (misma categoría de regla dura
-      //      pero más costoso de recuperar).
-      //  (b) si no, sólo iniciar el stretch si los próximos
-      //      min_consecutive_work_days días están libres de fixed-off,
-      //      para no terminar con un ciclo corto.
-      let futureRest = restDay + 1
-      for (let k = d + 1; k < N; k++) {
-        if (fixed[k] === 'weekend-off' || fixed[k] === 'off-request') {
-          futureRest += 1
-        } else {
-          break
-        }
-      }
-      if (futureRest > maxR) {
-        decision = 'work'
-      } else if (canStartStretch(fixed, d, convention.min_consecutive_work_days)) {
+      if (canStartStretch(fixed, d, convention.min_consecutive_work_days)) {
         decision = 'work'
       } else {
         decision = 'rest'
