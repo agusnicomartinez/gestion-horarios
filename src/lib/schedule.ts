@@ -7,6 +7,7 @@ import type {
   ScheduleEntry,
   Shift,
   WorkShift,
+  WorkingDaysPattern,
 } from '../types/database'
 import { eachDayInMonth, fromISO, toISO, addDays } from './dates'
 import { format } from 'date-fns'
@@ -79,6 +80,11 @@ export interface GenerateInput {
   /** Convenio aplicable. Si no se pasa, se usa el default fijado en este
    *  módulo (espejo de DEFAULT_CONVENTION en db.ts). */
   convention?: ConventionSettings
+  /** Patrón de días laborables de la categoría. Para `mon-fri` y
+   *  `mon-sat` los días fuera del patrón son off automático para toda
+   *  la categoría y se saltean las reglas de ciclos, descansos y finde
+   *  libre obligatorio del convenio (la regla de 12 h se mantiene). */
+  workingDays?: WorkingDaysPattern
 }
 
 const DEFAULT_COVERAGE = {
@@ -1046,11 +1052,20 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
   const convention = input.convention ?? DEFAULT_CONVENTION
   const coverage = input.coverage ?? DEFAULT_COVERAGE
   const overrides = input.coverageOverrides ?? []
+  const workingDays: WorkingDaysPattern = input.workingDays ?? 'all'
+  const isRestricted = workingDays !== 'all'
 
   const monthDate = fromISO(input.monthISO)
   const days = eachDayInMonth(monthDate)
   const daysISO = days.map(toISO)
   const N = days.length
+
+  // ¿Es un día laborable para el patrón? dow: 0=dom,1=lun,...,6=sáb.
+  const isWorkingDow = (dow: number): boolean => {
+    if (workingDays === 'mon-fri') return dow >= 1 && dow <= 5
+    if (workingDays === 'mon-sat') return dow >= 1 && dow <= 6
+    return true
+  }
 
   // Carry-over por empleado
   const carry = new Map<string, CarryStats>()
@@ -1061,6 +1076,22 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
 
   // Fase 1: demanda + disponibilidad
   const demand = buildDailyDemand(daysISO, coverage, overrides)
+  // En modo restringido, los días fuera del patrón tienen demanda cero
+  // (nadie trabaja ese día en la categoría).
+  if (isRestricted) {
+    for (let d = 0; d < N; d++) {
+      if (!isWorkingDow(days[d].getDay())) {
+        demand[d] = {
+          morning: { min: 0, max: 0 },
+          afternoon: { min: 0, max: 0 },
+          night: { min: 0, max: 0 },
+          partido: { min: 0, max: 0 },
+          minTotal: 0,
+          maxTotal: 0,
+        }
+      }
+    }
+  }
   const weekends = findWeekends(days)
   const availability = buildDailyAvailability(
     input.employees,
@@ -1092,6 +1123,52 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
       kind: 'understaffed',
       detail: `Plantilla insuficiente este mes: ${totalDemand} turnos requeridos vs ${totalCapacity} persona-días disponibles`,
     })
+  }
+
+  // Modo restringido (L-V / L-S): en estas categorías no aplica el
+  // convenio de ciclos/descansos/finde libre. Los días fuera del
+  // patrón son off automático para toda la categoría, y los días del
+  // patrón son work para todos los empleados (rotación por turno en
+  // fase 3, respetando 12 h y especialistas).
+  if (isRestricted) {
+    const plansFixed = new Map<string, PlanState[]>()
+    for (const e of input.employees) {
+      const plan: PlanState[] = new Array(N)
+      for (let d = 0; d < N; d++) {
+        const dow = days[d].getDay()
+        if (isOff(e.id, daysISO[d], input.approvedRequests)) {
+          plan[d] = 'off-request'
+        } else if (!isWorkingDow(dow)) {
+          plan[d] = 'weekend-off'
+        } else {
+          plan[d] = 'work'
+        }
+      }
+      plansFixed.set(e.id, plan)
+    }
+    const ctxR: PlanContext = {
+      daysISO,
+      weekends,
+      demand,
+      convention,
+      allOffs: input.approvedRequests,
+      plans: plansFixed,
+      weekendIdx: new Map(),
+      carry,
+    }
+    const phase3R = assignShifts(ctxR, input.employees, input.approvedRequests)
+    // Filtrar violations que no aplican a categorías restringidas:
+    // los ciclos / finde libre obligatorio / budget no aplican acá.
+    const filtered = phase3R.violations.filter(
+      (v) =>
+        v.kind !== 'short-stretch' &&
+        v.kind !== 'over-max-rest' &&
+        v.kind !== 'no-weekend-rest',
+    )
+    return {
+      entries: phase3R.entries,
+      violations: [...violations, ...filtered],
+    }
   }
 
   // Asignar findes libres sintéticos

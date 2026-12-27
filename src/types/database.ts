@@ -30,6 +30,19 @@ export interface ShiftBounds {
   max: number | null
 }
 
+/**
+ * Patrón de días laborables de una categoría.
+ *  - `all`: trabaja los 7 días de la semana. Se aplican todas las reglas
+ *    duras y blandas del convenio (ciclos, descansos, finde libre).
+ *  - `mon-fri`: trabaja de lunes a viernes; sábado y domingo son off
+ *    automático para toda la categoría. No aplican las reglas de
+ *    ciclos / descansos / finde libre obligatorio del convenio
+ *    (sólo la regla de 12 h entre turnos).
+ *  - `mon-sat`: trabaja de lunes a sábado; domingo es off automático.
+ *    Mismas exenciones que `mon-fri`.
+ */
+export type WorkingDaysPattern = 'all' | 'mon-fri' | 'mon-sat'
+
 export interface Category {
   id: string
   department_id: string
@@ -40,6 +53,9 @@ export interface Category {
     night: ShiftBounds
     partido: ShiftBounds
   }
+  /** Días de la semana en los que la categoría presta servicio. Si falta
+   *  (datos antiguos) se asume `all` para retrocompatibilidad. */
+  working_days?: WorkingDaysPattern
   created_at: string
 }
 

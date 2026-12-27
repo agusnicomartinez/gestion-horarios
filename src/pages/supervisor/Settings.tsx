@@ -415,6 +415,28 @@ export default function Settings() {
                 <div className="grow">
                   <strong>{c.name}</strong>
                   <div className="muted small">Departamento: {dept?.name ?? '—'}</div>
+                  <label className="working-days-select" style={{ display: 'block', marginTop: 8 }}>
+                    <span className="muted small">Días que presta servicio</span>
+                    <select
+                      value={c.working_days ?? 'all'}
+                      onChange={async (e) => {
+                        await db.categories.update(c.id, {
+                          working_days: e.target.value as 'all' | 'mon-fri' | 'mon-sat',
+                        })
+                        reload()
+                      }}
+                    >
+                      <option value="all">Todos los días (L-D)</option>
+                      <option value="mon-fri">Lunes a viernes</option>
+                      <option value="mon-sat">Lunes a sábado</option>
+                    </select>
+                    {(c.working_days ?? 'all') !== 'all' && (
+                      <div className="muted small">
+                        No aplican ciclos, descansos ni finde libre obligatorio.
+                        Sólo la regla de 12 h entre turnos.
+                      </div>
+                    )}
+                  </label>
                   <table className="bounds-table">
                     <thead>
                       <tr>

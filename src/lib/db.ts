@@ -235,6 +235,15 @@ export async function runMigrations(): Promise<void> {
   const wantShifts = 'employee_shifts_array_v1'
   const wantWorkHours = 'annual_work_hours_v1'
   const wantConvention = 'convention_v1'
+  const wantWorkingDays = 'category_working_days_v1'
+
+  if (!applied.includes(wantWorkingDays)) {
+    for (const c of await db.categories.list()) {
+      if (!c.working_days) {
+        await db.categories.update(c.id, { working_days: 'all' })
+      }
+    }
+  }
 
   if (!applied.includes(wantConvention)) {
     const stored = read<Record<string, unknown>>('settings', {})
@@ -285,6 +294,7 @@ export async function runMigrations(): Promise<void> {
         night: { min: 0, max: 0 },
         partido: { min: 0, max: 0 },
       },
+      working_days: 'all',
       created_at: new Date().toISOString(),
     })
     cats = [cat]
@@ -322,5 +332,6 @@ export async function runMigrations(): Promise<void> {
   next.add(wantShifts)
   next.add(wantWorkHours)
   next.add(wantConvention)
+  next.add(wantWorkingDays)
   write(MIGRATIONS_KEY, [...next])
 }

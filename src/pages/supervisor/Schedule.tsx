@@ -262,6 +262,7 @@ export default function SupervisorSchedule() {
           coverage: cat.coverage,
           coverageOverrides: catOverrides,
           convention: settings.convention,
+          workingDays: cat.working_days ?? 'all',
         })
         generatedEntries.push(...result.entries)
         allViolations.push(...result.violations)
