@@ -412,13 +412,16 @@ function canStartStretch(
 /** Genera un plan personal greedy partiendo de los días con estado fijo
  *  (off-request, weekend-off) y aplicando reglas duras + soft.
  *  `delayDays` fuerza N días de rest al inicio (staggering) si el carry
- *  lo permite. */
+ *  lo permite. `firstStretchCap` acorta el primer ciclo generado por el
+ *  algoritmo (mínimo = min_consecutive_work_days, máximo = IDEAL_STRETCH)
+ *  para desincronizar ciclos entre empleados sin tocar max_rest. */
 function generatePersonalPlan(
   emp: Employee,
   carry: CarryStats,
   fixed: (PlanState | null)[],
   convention: ConventionSettings,
   delayDays: number,
+  firstStretchCap: number = IDEAL_STRETCH,
 ): PlanState[] {
   const N = fixed.length
   const plan: PlanState[] = new Array(N)
@@ -426,6 +429,7 @@ function generatePersonalPlan(
   let restDay = carry.consecutiveOff
   let lastStretchLen = carry.lastStretchLength
   let delayLeft = stretchDay > 0 ? 0 : delayDays
+  let isFirstStretch = carry.stretchDay === 0
   void emp
 
   for (let d = 0; d < N; d++) {
@@ -462,7 +466,10 @@ function generatePersonalPlan(
     } else if (stretchDay === 0 && restDay >= maxR) {
       // Forzado a empezar aunque luego rompa stretch — el max rest gana.
       decision = 'work'
-    } else if (stretchDay >= 1 && stretchDay >= IDEAL_STRETCH) {
+    } else if (
+      stretchDay >= 1 &&
+      stretchDay >= (isFirstStretch ? firstStretchCap : IDEAL_STRETCH)
+    ) {
       decision = 'rest'
     } else if (stretchDay >= 1) {
       decision = 'work'
@@ -491,6 +498,8 @@ function generatePersonalPlan(
       if (stretchDay > 0) {
         lastStretchLen = stretchDay
         stretchDay = 0
+        // El primer ciclo ya terminó; a partir de acá se aplica IDEAL_STRETCH.
+        isFirstStretch = false
       }
       restDay += 1
     }
@@ -528,6 +537,11 @@ function planScore(
     const maxTotal = demand[d].maxTotal
     if (maxTotal !== null && work > maxTotal) {
       score += (work - maxTotal) * 10
+    } else if (maxTotal === null && work > demand[d].minTotal) {
+      // Sin max explícito: igual penalizar levemente el exceso para
+      // forzar al algoritmo a distribuir trabajos (escalonar ciclos)
+      // en vez de amontonar a todos los empleados los mismos días.
+      score += (work - demand[d].minTotal) * 1
     }
   }
   return score
@@ -1241,6 +1255,17 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
       baseCarry.consecutiveOff < convention.min_rest_days
         ? [0]
         : offsetCandidates(convention)
+    // Variantes para la longitud del primer ciclo (desincroniza empleados
+    // sin tocar max_rest). Va de min_consecutive_work_days hasta
+    // IDEAL_STRETCH inclusive.
+    const firstStretchCaps: number[] = []
+    for (
+      let s = convention.min_consecutive_work_days;
+      s <= IDEAL_STRETCH;
+      s++
+    ) {
+      firstStretchCaps.push(s)
+    }
     for (const delay of delayOptions) {
       // No agregar tanto delay que el consecutiveOff inicial supere el
       // max permitido (regla dura).
@@ -1249,12 +1274,14 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
           ? convention.rest_after_max_stretch
           : convention.max_rest_days
       if (baseCarry.consecutiveOff + delay > maxR) continue
-      const plan = generatePersonalPlan(e, baseCarry, fixed, convention, delay)
-      if (!validatePlan(plan, baseCarry, convention)) continue
-      const sc = planScore(plan, workCountSoFar, demand)
-      if (sc < bestScore) {
-        bestScore = sc
-        bestPlan = plan
+      for (const cap of firstStretchCaps) {
+        const plan = generatePersonalPlan(e, baseCarry, fixed, convention, delay, cap)
+        if (!validatePlan(plan, baseCarry, convention)) continue
+        const sc = planScore(plan, workCountSoFar, demand)
+        if (sc < bestScore) {
+          bestScore = sc
+          bestPlan = plan
+        }
       }
     }
     if (!bestPlan) {
