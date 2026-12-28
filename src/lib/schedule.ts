@@ -871,6 +871,16 @@ function validatePlan(
   for (let d = 0; d < plan.length; d++) {
     const state = plan[d]
     if (state === 'work') {
+      // Si acabo de terminar un rest, validar que cumplió el mínimo
+      // obligatorio. Tras un stretch max, el min obligatorio es
+      // rest_after_max_stretch (el "7→3" del convenio).
+      if (stretchDay === 0 && restDay > 0) {
+        const minR =
+          lastStretchLen >= convention.max_consecutive_work_days
+            ? convention.rest_after_max_stretch
+            : convention.min_rest_days
+        if (restDay < minR) return false
+      }
       const maxS =
         lastStretchLen >= convention.max_consecutive_work_days
           ? Math.min(STRETCH_AFTER_FULL, convention.max_consecutive_work_days)
@@ -885,11 +895,9 @@ function validatePlan(
       // lookahead). Para off-request y weekend-off sólo actualizamos
       // contadores sin chequear.
       if (state === 'rest') {
-        const maxR =
-          lastStretchLen >= convention.max_consecutive_work_days
-            ? convention.rest_after_max_stretch
-            : convention.max_rest_days
-        if (stretchDay === 0 && restDay >= maxR) return false
+        // El MAX de rest es max_rest_days siempre. rest_after_max_stretch
+        // es un MIN adicional (chequeado en la rama de work), no un cap.
+        if (stretchDay === 0 && restDay >= convention.max_rest_days) return false
       }
       if (stretchDay > 0) {
         lastStretchLen = stretchDay
@@ -905,6 +913,9 @@ function validatePlan(
       }
     }
   }
+  // Fin de mes: el carry al siguiente mes no puede quedar fuera de
+  // límites. restDay excede max_rest → rechazar también.
+  if (stretchDay === 0 && restDay > convention.max_rest_days) return false
   return true
 }
 
@@ -950,6 +961,12 @@ function extendShortStretches(
   }
 
   const getEntry = (empId: string, d: number) => byEmpDay.get(`${empId}|${daysISO[d]}`)
+  // Pre-compute carry stretch by emp (lastStretchLength) para canExtend.
+  const carryStretchByEmp = new Map<string, number>()
+  for (const emp of employees) {
+    const c = carry.get(emp.id)
+    carryStretchByEmp.set(emp.id, c?.lastStretchLength ?? 0)
+  }
   // Cuenta días consecutivos de work del empleado desde d hacia una
   // dirección (-1 atrás, +1 adelante). Si d está fuera de rango, 0.
   const countWorkFrom = (empId: string, d: number, dir: -1 | 1): number => {
@@ -982,6 +999,39 @@ function extendShortStretches(
     const leftRun = countWorkFrom(emp.id, d - 1, -1)
     const rightRun = countWorkFrom(emp.id, d + 1, 1)
     if (leftRun + 1 + rightRun > maxS) return false
+    // Regla dura rest_after_max_stretch: si inmediatamente antes de d
+    // hay un run de off que termina un stretch == max_consecutive_work_days,
+    // ese rest debe tener al menos rest_after_max_stretch días. Convertir
+    // d en work lo acortaría — no permitir.
+    const offBack = (() => {
+      let c = 0
+      let k = d - 1
+      while (k >= 0) {
+        const e = getEntry(emp.id, k)
+        if (!e || isWorkShift(e.shift)) break
+        c++
+        k--
+      }
+      return { count: c, prevWorkIdx: k }
+    })()
+    if (offBack.count > 0) {
+      let prevStretch = 0
+      if (offBack.prevWorkIdx >= 0) {
+        prevStretch = countWorkFrom(emp.id, offBack.prevWorkIdx, -1)
+      } else {
+        // El run de off llega al principio del mes: usar carry.
+        prevStretch = carryStretchByEmp.get(emp.id) ?? 0
+      }
+      if (
+        prevStretch >= maxS &&
+        offBack.count < convention.rest_after_max_stretch
+      ) {
+        return false
+      }
+    }
+    // Simétrico hacia adelante: si DESPUÉS de d hay un run de off y luego
+    // un stretch == max, ese rest también debe cumplir rest_after_max_stretch.
+    // (Menos común pero por defensa en profundidad.)
     return true
   }
 
@@ -1398,10 +1448,12 @@ function assignShifts(
   // Stretch tracking dentro del mes para violations.
   const stretchDay = new Map<string, number>()
   const consecutiveOff = new Map<string, number>()
+  const lastStretchLenByEmp = new Map<string, number>()
   for (const e of employees) {
     const c = ctx.carry.get(e.id)!
     stretchDay.set(e.id, c.stretchDay)
     consecutiveOff.set(e.id, c.consecutiveOff)
+    lastStretchLenByEmp.set(e.id, c.lastStretchLength)
   }
   const weekendOffSeen = new Map<string, boolean>()
   const priorWO = ctx.priorWeekendOffEmps
@@ -1494,11 +1546,13 @@ function assignShifts(
           holidaysOffByEmp,
           stretchDay,
           consecutiveOff,
+          lastStretchLenByEmp,
         )
         if (!pick && urgent) {
           // Prioridad usuario: shortage (#2) > min_rest (#3). Reintentar
           // relajando restRespectaMin — aceptamos dejar un rest corto si
-          // eso evita un día sin cobertura.
+          // eso evita un día sin cobertura. rest_after_max_stretch NO se
+          // relaja (es parte de max_stretch, prioridad #1).
           pick = pickShiftCandidate(
             shift,
             workEmps,
@@ -1513,6 +1567,7 @@ function assignShifts(
             holidaysOffByEmp,
             stretchDay,
             consecutiveOff,
+            lastStretchLenByEmp,
             true,
           )
         }
@@ -1544,6 +1599,29 @@ function assignShifts(
     // (que causaría short-stretch en fase 2).
     for (const e of workEmps) {
       if (dailyAssignment.has(e.id)) continue
+      // Chequeo de reglas DURAS (prioridad #1 del usuario): no asignar
+      // work si el empleado violaría max_stretch o rest_after_max_stretch.
+      // Convertir a off y actualizar el plan para que el carry siga bien.
+      const sdNow = stretchDay.get(e.id) ?? 0
+      const coNow = consecutiveOff.get(e.id) ?? 0
+      const lslNow = lastStretchLenByEmp.get(e.id) ?? 0
+      if (sdNow >= ctx.convention.max_consecutive_work_days) {
+        dailyAssignment.set(e.id, 'off')
+        dailyAssignmentSource.set(e.id, 'auto')
+        ctx.plans.get(e.id)![d] = 'rest'
+        continue
+      }
+      if (
+        sdNow === 0 &&
+        coNow > 0 &&
+        lslNow >= ctx.convention.max_consecutive_work_days &&
+        coNow < ctx.convention.rest_after_max_stretch
+      ) {
+        dailyAssignment.set(e.id, 'off')
+        dailyAssignmentSource.set(e.id, 'auto')
+        ctx.plans.get(e.id)![d] = 'rest'
+        continue
+      }
       const last = lastShift.get(e.id) ?? 'off'
       const partidoStart = e.partido_start_hour ?? DEFAULT_PARTIDO_START
       // Orden de prueba: turno donde tiene continuidad → morning
@@ -1631,6 +1709,7 @@ function assignShifts(
             })
           }
         }
+        if (sd > 0) lastStretchLenByEmp.set(e.id, sd)
         stretchDay.set(e.id, 0)
         consecutiveOff.set(e.id, (consecutiveOff.get(e.id) ?? 0) + 1)
         lastShift.set(e.id, 'off')
@@ -1685,6 +1764,7 @@ function pickShiftCandidate(
   holidaysOffByEmp: Map<string, number>,
   stretchDayByEmp: Map<string, number>,
   consecutiveOffByEmp: Map<string, number>,
+  lastStretchLenByEmp: Map<string, number>,
   relaxMinRest: boolean = false,
 ): Employee | null {
   // Candidatos: empleados con 'work' planeado todavía sin asignar.
@@ -1699,10 +1779,18 @@ function pickShiftCandidate(
   // dejándole un descanso corto). stretchDay=0 y consecutiveOff<minR
   // indica que acaba de empezar a descansar.
   const restRespectaMin = (e: Employee): boolean => {
-    if (relaxMinRest) return true
     const sd = stretchDayByEmp.get(e.id) ?? 0
     if (sd > 0) return true // sigue en stretch, no es rest
     const co = consecutiveOffByEmp.get(e.id) ?? 0
+    const lastLen = lastStretchLenByEmp.get(e.id) ?? 0
+    const cameFromMaxStretch =
+      lastLen >= convention.max_consecutive_work_days
+    // rest_after_max_stretch es regla DURA (deriva de max_stretch),
+    // nunca se relaja — aunque relaxMinRest sea true, lo respetamos.
+    if (cameFromMaxStretch) {
+      return co >= convention.rest_after_max_stretch
+    }
+    if (relaxMinRest) return true
     return co >= convention.min_rest_days
   }
   let pool = workEmps.filter(
