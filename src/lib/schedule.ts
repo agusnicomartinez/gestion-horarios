@@ -1137,6 +1137,180 @@ function shortenOverMaxStretches(
   }
 }
 
+/** Post-pass: extiende rests < min_rest_days a min_rest_days convirtiendo
+ *  un día work adyacente del mismo empleado en off. Prefiere recortar
+ *  por el final del run posterior (el primer día del segundo run) ya
+ *  que suele ser un día "pullado" por fase 3. No lo hace si causaría
+ *  shortage en la demanda mínima de ese día, ni si tocaría un día con
+ *  source='request'. */
+function fixShortRests(
+  entries: Omit<ScheduleEntry, 'id' | 'schedule_id'>[],
+  employees: Employee[],
+  daysISO: string[],
+  demand: DailyDemand[],
+  carry: Map<string, CarryStats>,
+  convention: ConventionSettings,
+): void {
+  const N = daysISO.length
+  const minRest = convention.min_rest_days
+  const byEmpDay = new Map<string, Omit<ScheduleEntry, 'id' | 'schedule_id'>>()
+  for (const en of entries) byEmpDay.set(`${en.employee_id}|${en.date}`, en)
+  const getEntry = (empId: string, d: number) =>
+    d < 0 || d >= N ? undefined : byEmpDay.get(`${empId}|${daysISO[d]}`)
+  const isWork = (s: Shift | undefined): s is WorkShift =>
+    s === 'morning' || s === 'afternoon' || s === 'night' || s === 'partido'
+  // Cover por fecha/shift para chequear shortage.
+  const coverByDate = new Map<string, Record<WorkShift, number>>()
+  for (const d of daysISO) coverByDate.set(d, { morning: 0, afternoon: 0, night: 0, partido: 0 })
+  for (const en of entries) {
+    if (isWork(en.shift)) coverByDate.get(en.date)![en.shift as WorkShift] += 1
+  }
+
+  for (const emp of employees) {
+    const c = carry.get(emp.id)
+    const carryRest = c?.consecutiveOff ?? convention.min_rest_days
+    // Detectar runs de off (no-work y no-request). Para cada run, si su
+    // longitud es < minRest Y está entre dos runs de work, extenderlo.
+    let d = 0
+    while (d < N) {
+      const en = getEntry(emp.id, d)
+      if (en && isWork(en.shift)) { d++; continue }
+      // Encontrar fin del run de off.
+      let end = d
+      while (end + 1 < N) {
+        const nx = getEntry(emp.id, end + 1)
+        if (nx && isWork(nx.shift)) break
+        end++
+      }
+      let runLen = end - d + 1
+      if (d === 0 && carryRest > 0) runLen += carryRest
+      // Sólo nos interesan rests cortos EN EL INTERIOR del mes (con
+      // work antes y después).
+      const prevWork = d > 0 && isWork(getEntry(emp.id, d - 1)?.shift)
+      const nextWork = end < N - 1 && isWork(getEntry(emp.id, end + 1)?.shift)
+      if (prevWork && nextWork && runLen < minRest) {
+        // Intentar convertir el PRIMER día del run siguiente (end+1) en
+        // off para extender el rest 1 día. Si no se puede (shortage o
+        // request), probar el ÚLTIMO día del run anterior (d-1).
+        const forward = end + 1
+        const back = d - 1
+        const tryConvert = (k: number): boolean => {
+          const ent = getEntry(emp.id, k)
+          if (!ent || !isWork(ent.shift)) return false
+          if (ent.source === 'request') return false
+          const shift = ent.shift as WorkShift
+          const cover = coverByDate.get(ent.date)!
+          const minSh = demand[k][shift].min
+          if (cover[shift] - 1 < minSh) return false
+          cover[shift] -= 1
+          ent.shift = 'off'
+          ent.source = 'auto'
+          return true
+        }
+        // Repetir hasta completar minRest o no poder.
+        while (runLen < minRest) {
+          if (tryConvert(end + 1)) { end += 1; runLen += 1; continue }
+          if (tryConvert(d - 1)) { d -= 1; runLen += 1; continue }
+          break
+        }
+      }
+      d = end + 1
+    }
+  }
+}
+
+/** Post-pass: colapsa over-cover. Si un shift tiene más empleados que
+ *  su max en un día, intenta mover uno de los "extras" a off siempre
+ *  que:
+ *    - El empleado es polivalente (no es el especialista único).
+ *    - Su stretch actual en ese día ya cumple min_consecutive_work_days
+ *      (puede librar sin generar short-stretch).
+ *    - El día siguiente del empleado también es off (así no queda un
+ *      rest aislado de 1 día) o estamos al fin del mes.
+ *    - El día anterior del empleado era work (si no, el movimiento no
+ *      cambia nada útil).
+ *  Preferimos mover al que tenga el stretch más largo (más días ya
+ *  trabajados, más "ganado" el descanso). */
+function collapseOverCover(
+  entries: Omit<ScheduleEntry, 'id' | 'schedule_id'>[],
+  employees: Employee[],
+  daysISO: string[],
+  demand: DailyDemand[],
+  carry: Map<string, CarryStats>,
+  convention: ConventionSettings,
+): void {
+  const N = daysISO.length
+  const minCycle = convention.min_consecutive_work_days
+  const minRest = convention.min_rest_days
+  const byEmpDay = new Map<string, Omit<ScheduleEntry, 'id' | 'schedule_id'>>()
+  for (const en of entries) byEmpDay.set(`${en.employee_id}|${en.date}`, en)
+  const getEntry = (empId: string, d: number) =>
+    d < 0 || d >= N ? undefined : byEmpDay.get(`${empId}|${daysISO[d]}`)
+  const isWork = (s: Shift | undefined): s is WorkShift =>
+    s === 'morning' || s === 'afternoon' || s === 'night' || s === 'partido'
+
+  for (let d = 0; d < N; d++) {
+    const empsThisDayByShift: Record<WorkShift, Employee[]> = {
+      morning: [], afternoon: [], night: [], partido: [],
+    }
+    for (const emp of employees) {
+      const en = getEntry(emp.id, d)
+      if (en && isWork(en.shift)) empsThisDayByShift[en.shift as WorkShift].push(emp)
+    }
+    for (const shift of ['morning', 'afternoon', 'night', 'partido'] as WorkShift[]) {
+      const maxSh = demand[d][shift].max
+      if (maxSh === null) continue
+      const current = empsThisDayByShift[shift]
+      let over = current.length - maxSh
+      if (over <= 0) continue
+      // Para cada "extra" posible, calcular stretch actual y filtrar.
+      type Cand = { emp: Employee; stretch: number }
+      const cands: Cand[] = []
+      for (const emp of current) {
+        // No mover especialistas (sólo pueden hacer este shift).
+        const shifts = emp.shifts ?? ['morning', 'afternoon']
+        if (shifts.length === 1) continue
+        // Contar stretch actual hacia atrás (incluyendo este día).
+        const c = carry.get(emp.id)
+        const carryStretch = c?.stretchDay ?? 0
+        let stretch = 1
+        for (let k = d - 1; k >= 0; k--) {
+          const e = getEntry(emp.id, k)
+          if (!e || !isWork(e.shift)) break
+          stretch++
+        }
+        if (d - stretch + 1 === 0 && carryStretch > 0) stretch += carryStretch
+        if (stretch < minCycle) continue // no puede librar sin short-stretch
+        // El día siguiente debe ser off (si existe).
+        const next = getEntry(emp.id, d + 1)
+        if (next && isWork(next.shift)) continue
+        // El día anterior debe haber sido work (si no, no estamos
+        // reduciendo coverage realmente; con stretch >= minCycle, ya lo es).
+        // El nuevo rest resultante debe cumplir min_rest (contar off
+        // consecutivos a partir de d inclusive).
+        let newRest = 1
+        for (let k = d + 1; k < N; k++) {
+          const e = getEntry(emp.id, k)
+          if (!e || isWork(e.shift)) break
+          newRest++
+        }
+        if (newRest < minRest) continue
+        cands.push({ emp, stretch })
+      }
+      // Preferir el stretch más largo (más días ya trabajados).
+      cands.sort((a, b) => b.stretch - a.stretch)
+      for (const c of cands) {
+        if (over <= 0) break
+        const en = getEntry(c.emp.id, d)!
+        if (en.source === 'request') continue
+        en.shift = 'off'
+        en.source = 'auto'
+        over -= 1
+      }
+    }
+  }
+}
+
 /** Detecta runs de trabajo consecutivo que excedan max_consecutive_work_days
  *  por empleado. El algoritmo ya debería prevenirlo, pero post-pass y
  *  urgent-pulls pueden combinarse para producir uno — emitirlo como
@@ -1306,6 +1480,7 @@ function assignShifts(
           isHoliday,
           holidaysOffByEmp,
           stretchDay,
+          consecutiveOff,
         )
         if (!pick) break
         dailyAssignment.set(pick.id, shift)
@@ -1475,6 +1650,7 @@ function pickShiftCandidate(
   isHoliday: boolean,
   holidaysOffByEmp: Map<string, number>,
   stretchDayByEmp: Map<string, number>,
+  consecutiveOffByEmp: Map<string, number>,
 ): Employee | null {
   // Candidatos: empleados con 'work' planeado todavía sin asignar.
   // Filtrar también los que ya llegaron a max_consecutive_work_days
@@ -1483,8 +1659,22 @@ function pickShiftCandidate(
     const sd = stretchDayByEmp.get(e.id) ?? 0
     return sd < convention.max_consecutive_work_days
   }
+  // Para el urgent-pull: no sacar a un empleado que esté en rest si
+  // todavía no cumplió min_rest_days (romperíamos la regla dura
+  // dejándole un descanso corto). stretchDay=0 y consecutiveOff<minR
+  // indica que acaba de empezar a descansar.
+  const restRespectaMin = (e: Employee): boolean => {
+    const sd = stretchDayByEmp.get(e.id) ?? 0
+    if (sd > 0) return true // sigue en stretch, no es rest
+    const co = consecutiveOffByEmp.get(e.id) ?? 0
+    return co >= convention.min_rest_days
+  }
   let pool = workEmps.filter(
-    (e) => !dailyAssignment.has(e.id) && shiftAllowed(e, shift) && stretchRespectaMax(e),
+    (e) =>
+      !dailyAssignment.has(e.id) &&
+      shiftAllowed(e, shift) &&
+      stretchRespectaMax(e) &&
+      restRespectaMin(e),
   )
   pool = pool.filter((e) =>
     canTransition(
@@ -1504,7 +1694,7 @@ function pickShiftCandidate(
         if (curr !== 'off') return false
         if (dailyAssignmentSource.get(e.id) !== 'auto') return false
       }
-      return shiftAllowed(e, shift) && stretchRespectaMax(e)
+      return shiftAllowed(e, shift) && stretchRespectaMax(e) && restRespectaMin(e)
     })
     pool = pool.filter((e) =>
       canTransition(
@@ -1866,6 +2056,31 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
   // dejan con stretch=1). Intenta agregar work en días adyacentes si
   // son 'off' auto y no causa over-cover ni viola reglas duras.
   extendShortStretches(
+    phase3.entries,
+    input.employees,
+    daysISO,
+    demand,
+    carry,
+    convention,
+  )
+  // Post-pass 3: colapsar over-cover. Si un shift tiene más cobertura
+  // que su max en un día, mover un empleado "extra" a off siempre que
+  // ya cumpla min_consecutive_work_days y no deje un rest de 1 día
+  // aislado.
+  collapseOverCover(
+    phase3.entries,
+    input.employees,
+    daysISO,
+    demand,
+    carry,
+    convention,
+  )
+  // Post-pass 4: fix rests demasiado cortos (< min_rest_days). Si un
+  // empleado terminó con un rest aislado por efecto de un urgent-pull
+  // intermedio, intentamos convertir un día work adyacente en off
+  // para extender el rest a min_rest_days (siempre que no cause
+  // shortage en demand min).
+  fixShortRests(
     phase3.entries,
     input.employees,
     daysISO,
