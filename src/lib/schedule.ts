@@ -1192,8 +1192,6 @@ function fixShortRests(
         // Intentar convertir el PRIMER día del run siguiente (end+1) en
         // off para extender el rest 1 día. Si no se puede (shortage o
         // request), probar el ÚLTIMO día del run anterior (d-1).
-        const forward = end + 1
-        const back = d - 1
         const tryConvert = (k: number): boolean => {
           const ent = getEntry(emp.id, k)
           if (!ent || !isWork(ent.shift)) return false
