@@ -216,9 +216,46 @@ export default function Settings() {
 
   if (!settings) return <p>Cargando...</p>
 
+  function exportAll() {
+    const dump: Record<string, unknown> = {}
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i)
+      if (!k || !k.startsWith('gh:')) continue
+      const raw = localStorage.getItem(k)
+      try {
+        dump[k.slice(3)] = raw ? JSON.parse(raw) : null
+      } catch {
+        dump[k.slice(3)] = raw
+      }
+    }
+    const payload = {
+      exported_at: new Date().toISOString(),
+      version: 1,
+      data: dump,
+    }
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
+    a.href = url
+    a.download = `gestion-horarios-export-${stamp}.json`
+    document.body.appendChild(a)
+    a.click()
+    document.body.removeChild(a)
+    URL.revokeObjectURL(url)
+  }
+
   return (
     <section>
       <h1>Ajustes</h1>
+
+      <div className="card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '1rem' }}>
+        <div>
+          <strong>Exportar todos los datos</strong>
+          <div className="muted small">Descarga un JSON con convenio, empleados, feriados, solicitudes y todos los cronogramas. Útil para backup o para compartir al diagnosticar un problema.</div>
+        </div>
+        <button type="button" onClick={exportAll}>Exportar JSON</button>
+      </div>
 
       <form className="card form" onSubmit={onSaveSettings}>
         <h2>Parámetros globales</h2>
