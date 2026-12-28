@@ -123,6 +123,7 @@ export interface Violation {
     | 'no-afternoon-coverage'
     | 'short-stretch'
     | 'over-max-rest'
+    | 'over-max-cycle'
     | 'no-weekend-rest'
     | 'budget-deviation'
     | 'understaffed'
@@ -915,6 +916,19 @@ function extendShortStretches(
   }
 
   const getEntry = (empId: string, d: number) => byEmpDay.get(`${empId}|${daysISO[d]}`)
+  // Cuenta días consecutivos de work del empleado desde d hacia una
+  // dirección (-1 atrás, +1 adelante). Si d está fuera de rango, 0.
+  const countWorkFrom = (empId: string, d: number, dir: -1 | 1): number => {
+    let c = 0
+    let k = d
+    while (k >= 0 && k < N) {
+      const en = getEntry(empId, k)
+      if (!en || !isWorkShift(en.shift)) break
+      c++
+      k += dir
+    }
+    return c
+  }
   const canExtend = (emp: Employee, d: number, shift: WorkShift): boolean => {
     if (d < 0 || d >= N) return false
     const en = getEntry(emp.id, d)
@@ -929,6 +943,11 @@ function extendShortStretches(
     const cover = coverByDate.get(daysISO[d])!
     const maxSh = demand[d][shift].max
     if (maxSh !== null && cover[shift] + 1 > maxSh) return false
+    // Convertir d a work uniría cualquier run adyacente de work. El
+    // stretch resultante no puede exceder max_consecutive_work_days.
+    const leftRun = countWorkFrom(emp.id, d - 1, -1)
+    const rightRun = countWorkFrom(emp.id, d + 1, 1)
+    if (leftRun + 1 + rightRun > maxS) return false
     return true
   }
 
@@ -1045,6 +1064,108 @@ function detectShortStretchViolations(
       }
     }
     // Run que llega al fin de mes: el carry siguiente lo continuará, no emito.
+  }
+  return out
+}
+
+/** Post-pass: recorre entries por empleado y si encuentra un run de
+ *  work consecutivo > max_consecutive_work_days, convierte los días
+ *  excedentes (desde el final del run) a 'off' auto. No toca días con
+ *  source='request' (ni weekend-off explicito de solicitud). */
+function shortenOverMaxStretches(
+  entries: Omit<ScheduleEntry, 'id' | 'schedule_id'>[],
+  employees: Employee[],
+  daysISO: string[],
+  carry: Map<string, CarryStats>,
+  convention: ConventionSettings,
+): void {
+  const N = daysISO.length
+  const maxS = convention.max_consecutive_work_days
+  const byEmpDay = new Map<string, Omit<ScheduleEntry, 'id' | 'schedule_id'>>()
+  for (const en of entries) byEmpDay.set(`${en.employee_id}|${en.date}`, en)
+  for (const emp of employees) {
+    const c = carry.get(emp.id)
+    const carryStretch = c?.stretchDay ?? 0
+    // Recorro por empleado detectando runs. Cuando detecto un run > maxS,
+    // convierto días del final en 'off' hasta llegar a maxS. Luego dejo
+    // el resto de la iteración recalculando desde el próximo día.
+    let d = 0
+    while (d < N) {
+      const en = byEmpDay.get(`${emp.id}|${daysISO[d]}`)
+      if (!en || !isWorkShift(en.shift)) { d++; continue }
+      // Encontrar fin del run.
+      let end = d
+      while (end + 1 < N) {
+        const nx = byEmpDay.get(`${emp.id}|${daysISO[end + 1]}`)
+        if (!nx || !isWorkShift(nx.shift)) break
+        end++
+      }
+      let runLen = end - d + 1
+      if (d === 0 && carryStretch > 0) runLen += carryStretch
+      // Cortar desde el final hasta llegar a maxS, saltando días con
+      // source='request' (no se tocan).
+      let cut = end
+      while (runLen > maxS && cut >= d) {
+        const ent = byEmpDay.get(`${emp.id}|${daysISO[cut]}`)!
+        if (ent.source === 'request') { cut--; continue }
+        ent.shift = 'off'
+        ent.source = 'auto'
+        runLen -= 1
+        cut--
+      }
+      d = end + 1
+    }
+  }
+}
+
+/** Detecta runs de trabajo consecutivo que excedan max_consecutive_work_days
+ *  por empleado. El algoritmo ya debería prevenirlo, pero post-pass y
+ *  urgent-pulls pueden combinarse para producir uno — emitirlo como
+ *  aviso le da visibilidad al supervisor. */
+function detectOverMaxStretchViolations(
+  entries: Omit<ScheduleEntry, 'id' | 'schedule_id'>[],
+  employees: Employee[],
+  daysISO: string[],
+  carry: Map<string, CarryStats>,
+  convention: ConventionSettings,
+): Violation[] {
+  const N = daysISO.length
+  const maxS = convention.max_consecutive_work_days
+  const byEmpDay = new Map<string, Omit<ScheduleEntry, 'id' | 'schedule_id'>>()
+  for (const en of entries) byEmpDay.set(`${en.employee_id}|${en.date}`, en)
+  const out: Violation[] = []
+  for (const emp of employees) {
+    const c = carry.get(emp.id)
+    const carryStretch = c?.stretchDay ?? 0
+    let runLen = 0
+    let runStart = -1
+    let emitted = false
+    for (let d = 0; d < N; d++) {
+      const en = byEmpDay.get(`${emp.id}|${daysISO[d]}`)
+      const isWork = en && isWorkShift(en.shift)
+      if (isWork) {
+        if (runLen === 0) {
+          runLen = 1
+          runStart = d
+          if (d === 0 && carryStretch > 0) runLen += carryStretch
+        } else {
+          runLen += 1
+        }
+        if (!emitted && runLen > maxS) {
+          out.push({
+            date: daysISO[runStart],
+            kind: 'over-max-cycle',
+            employeeId: emp.id,
+            detail: `${emp.full_name} trabaja ${runLen}+ días seguidos — máximo ${maxS}`,
+          })
+          emitted = true
+        }
+      } else {
+        runLen = 0
+        runStart = -1
+        emitted = false
+      }
+    }
   }
   return out
 }
@@ -1332,8 +1453,14 @@ function pickShiftCandidate(
   stretchDayByEmp: Map<string, number>,
 ): Employee | null {
   // Candidatos: empleados con 'work' planeado todavía sin asignar.
+  // Filtrar también los que ya llegaron a max_consecutive_work_days
+  // (pullarlos haría stretch > max).
+  const stretchRespectaMax = (e: Employee): boolean => {
+    const sd = stretchDayByEmp.get(e.id) ?? 0
+    return sd < convention.max_consecutive_work_days
+  }
   let pool = workEmps.filter(
-    (e) => !dailyAssignment.has(e.id) && shiftAllowed(e, shift),
+    (e) => !dailyAssignment.has(e.id) && shiftAllowed(e, shift) && stretchRespectaMax(e),
   )
   pool = pool.filter((e) =>
     canTransition(
@@ -1353,7 +1480,7 @@ function pickShiftCandidate(
         if (curr !== 'off') return false
         if (dailyAssignmentSource.get(e.id) !== 'auto') return false
       }
-      return shiftAllowed(e, shift)
+      return shiftAllowed(e, shift) && stretchRespectaMax(e)
     })
     pool = pool.filter((e) =>
       canTransition(
@@ -1690,7 +1817,18 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
     holidaySet,
     holidayStatsByEmp,
   )
-  // Post-pass: extender stretches cortos (producto de urgent-pulls que
+  // Post-pass 1: cortar stretches que excedan max_consecutive_work_days
+  // (puede ocurrir si fase 3 pulled un empleado que ya estaba cerca del
+  // tope o si una iteración previa de este propio post-pass los juntó).
+  // Convierte los días excedentes a 'off' auto desde el final del run.
+  shortenOverMaxStretches(
+    phase3.entries,
+    input.employees,
+    daysISO,
+    carry,
+    convention,
+  )
+  // Post-pass 2: extender stretches cortos (producto de urgent-pulls que
   // sacan a un empleado de su rest sólo el día que falta cobertura y lo
   // dejan con stretch=1). Intenta agregar work en días adyacentes si
   // son 'off' auto y no causa over-cover ni viola reglas duras.
@@ -1702,8 +1840,12 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
     carry,
     convention,
   )
-  // Recomputar violations de short-stretch tras el post-pass.
-  const nonShort = phase3.violations.filter((v) => v.kind !== 'short-stretch')
+  // Recomputar violations de short-stretch tras el post-pass + chequear
+  // que ningún empleado haya quedado con un stretch > max_consecutive_work_days
+  // (defensa en profundidad por si una pasada posterior los uniera).
+  const nonShort = phase3.violations.filter(
+    (v) => v.kind !== 'short-stretch' && v.kind !== 'over-max-cycle',
+  )
   const freshShort = detectShortStretchViolations(
     phase3.entries,
     input.employees,
@@ -1711,7 +1853,14 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
     carry,
     convention,
   )
-  violations.push(...nonShort, ...freshShort)
+  const freshOverMax = detectOverMaxStretchViolations(
+    phase3.entries,
+    input.employees,
+    daysISO,
+    carry,
+    convention,
+  )
+  violations.push(...nonShort, ...freshShort, ...freshOverMax)
 
   // Control de horas anuales (warning blando)
   if (input.annualWorkHours && input.annualWorkHours > 0) {
