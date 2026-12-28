@@ -886,6 +886,169 @@ interface ShiftAssignmentResult {
   holidaysOffThisMonth: Map<string, number>
 }
 
+/** Post-pass: si fase 3 dejó a un empleado con un stretch < min_cycle
+ *  (típicamente por urgent pull que lo saca de un rest/WO sólo el día
+ *  que falta cobertura), intenta extender el run convirtiendo días
+ *  adyacentes 'off' auto en work del mismo turno, siempre que no
+ *  cause over-cover ni exceda max_consecutive_work_days. */
+function extendShortStretches(
+  entries: Omit<ScheduleEntry, 'id' | 'schedule_id'>[],
+  employees: Employee[],
+  daysISO: string[],
+  demand: DailyDemand[],
+  carry: Map<string, CarryStats>,
+  convention: ConventionSettings,
+): void {
+  const N = daysISO.length
+  const minCycle = convention.min_consecutive_work_days
+  const maxS = convention.max_consecutive_work_days
+  const idxOf = new Map<string, number>()
+  daysISO.forEach((d, i) => idxOf.set(d, i))
+  // Index por (empId, d) → entry.
+  const byEmpDay = new Map<string, Omit<ScheduleEntry, 'id' | 'schedule_id'>>()
+  for (const en of entries) byEmpDay.set(`${en.employee_id}|${en.date}`, en)
+  // Cobertura actual por fecha×shift.
+  const coverByDate = new Map<string, Record<WorkShift, number>>()
+  for (const d of daysISO) coverByDate.set(d, { morning: 0, afternoon: 0, night: 0, partido: 0 })
+  for (const en of entries) {
+    if (isWorkShift(en.shift)) coverByDate.get(en.date)![en.shift as WorkShift] += 1
+  }
+
+  const getEntry = (empId: string, d: number) => byEmpDay.get(`${empId}|${daysISO[d]}`)
+  const canExtend = (emp: Employee, d: number, shift: WorkShift): boolean => {
+    if (d < 0 || d >= N) return false
+    const en = getEntry(emp.id, d)
+    if (!en) return false
+    // Sólo convertir days 'off' auto-generados (no request real).
+    if (en.shift !== 'off') return false
+    if (en.source !== 'auto') return false
+    // El empleado tiene que poder hacer ese shift.
+    const shifts = emp.shifts ?? ['morning', 'afternoon']
+    if (!shifts.includes(shift)) return false
+    // No exceder max de ese shift.
+    const cover = coverByDate.get(daysISO[d])!
+    const maxSh = demand[d][shift].max
+    if (maxSh !== null && cover[shift] + 1 > maxSh) return false
+    return true
+  }
+
+  for (const emp of employees) {
+    const c = carry.get(emp.id)
+    const carryStretch = c?.stretchDay ?? 0
+    // Recorro días y detecto runs de trabajo consecutivos (cualquier
+    // shift). Si el run < min_cycle, intento extenderlo agregando días
+    // adyacentes 'off' auto. El shift elegido para el nuevo día es el
+    // predominante del run.
+    let d = 0
+    while (d < N) {
+      const en = getEntry(emp.id, d)
+      if (!en || !isWorkShift(en.shift)) { d++; continue }
+      // Encontrar fin del run (días consecutivos trabajando, cualquier shift).
+      let end = d
+      const shiftCount: Partial<Record<WorkShift, number>> = {}
+      while (end < N) {
+        const nx = getEntry(emp.id, end)
+        if (!nx || !isWorkShift(nx.shift)) break
+        const sh = nx.shift as WorkShift
+        shiftCount[sh] = (shiftCount[sh] ?? 0) + 1
+        end++
+      }
+      end -= 1 // último índice inclusive
+      let runLen = end - d + 1
+      if (d === 0 && carryStretch > 0) runLen += carryStretch
+      // Shift del run (el más frecuente, desempato por el último).
+      const lastShift = getEntry(emp.id, end)!.shift as WorkShift
+      let preferred: WorkShift = lastShift
+      let maxCnt = shiftCount[lastShift] ?? 0
+      for (const sh of Object.keys(shiftCount) as WorkShift[]) {
+        const cnt = shiftCount[sh] ?? 0
+        if (cnt > maxCnt) { preferred = sh; maxCnt = cnt }
+      }
+      // Intentar extender si corto.
+      let intentos = 0
+      while (runLen < minCycle && intentos < minCycle) {
+        intentos++
+        if (runLen >= maxS) break
+        const back = d - 1
+        const forward = end + 1
+        let didExtend = false
+        if (canExtend(emp, back, preferred)) {
+          const ent = getEntry(emp.id, back)!
+          ent.shift = preferred
+          ent.source = 'auto'
+          coverByDate.get(ent.date)![preferred] += 1
+          d = back
+          runLen += 1
+          didExtend = true
+        } else if (canExtend(emp, forward, preferred)) {
+          const ent = getEntry(emp.id, forward)!
+          ent.shift = preferred
+          ent.source = 'auto'
+          coverByDate.get(ent.date)![preferred] += 1
+          end = forward
+          runLen += 1
+          didExtend = true
+        }
+        if (!didExtend) break
+      }
+      d = end + 1
+    }
+  }
+}
+
+/** Recorre entries por empleado y emite una violation por cada run de
+ *  work consecutivo que termine con menos de min_consecutive_work_days
+ *  (ignorando runs que terminan sólo porque el empleado tenía una
+ *  solicitud real — vacación/baja). */
+function detectShortStretchViolations(
+  entries: Omit<ScheduleEntry, 'id' | 'schedule_id'>[],
+  employees: Employee[],
+  daysISO: string[],
+  carry: Map<string, CarryStats>,
+  convention: ConventionSettings,
+): Violation[] {
+  const N = daysISO.length
+  const minCycle = convention.min_consecutive_work_days
+  const byEmpDay = new Map<string, Omit<ScheduleEntry, 'id' | 'schedule_id'>>()
+  for (const en of entries) byEmpDay.set(`${en.employee_id}|${en.date}`, en)
+  const out: Violation[] = []
+  for (const emp of employees) {
+    const c = carry.get(emp.id)
+    const carryStretch = c?.stretchDay ?? 0
+    let runLen = 0
+    let runInProgress = false
+    for (let d = 0; d < N; d++) {
+      const en = byEmpDay.get(`${emp.id}|${daysISO[d]}`)
+      const isWork = en && isWorkShift(en.shift)
+      if (isWork) {
+        if (!runInProgress) {
+          runInProgress = true
+          runLen = 1
+          if (d === 0 && carryStretch > 0) runLen += carryStretch
+        } else {
+          runLen += 1
+        }
+      } else {
+        if (runInProgress && runLen < minCycle) {
+          const forced = en?.source === 'request'
+          if (!forced) {
+            out.push({
+              date: daysISO[d],
+              kind: 'short-stretch',
+              employeeId: emp.id,
+              detail: `${emp.full_name} terminó un ciclo de solo ${runLen} día(s) — mínimo ${minCycle}`,
+            })
+          }
+        }
+        runInProgress = false
+        runLen = 0
+      }
+    }
+    // Run que llega al fin de mes: el carry siguiente lo continuará, no emito.
+  }
+  return out
+}
+
 function assignShifts(
   ctx: PlanContext,
   employees: Employee[],
@@ -1527,7 +1690,28 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
     holidaySet,
     holidayStatsByEmp,
   )
-  violations.push(...phase3.violations)
+  // Post-pass: extender stretches cortos (producto de urgent-pulls que
+  // sacan a un empleado de su rest sólo el día que falta cobertura y lo
+  // dejan con stretch=1). Intenta agregar work en días adyacentes si
+  // son 'off' auto y no causa over-cover ni viola reglas duras.
+  extendShortStretches(
+    phase3.entries,
+    input.employees,
+    daysISO,
+    demand,
+    carry,
+    convention,
+  )
+  // Recomputar violations de short-stretch tras el post-pass.
+  const nonShort = phase3.violations.filter((v) => v.kind !== 'short-stretch')
+  const freshShort = detectShortStretchViolations(
+    phase3.entries,
+    input.employees,
+    daysISO,
+    carry,
+    convention,
+  )
+  violations.push(...nonShort, ...freshShort)
 
   // Control de horas anuales (warning blando)
   if (input.annualWorkHours && input.annualWorkHours > 0) {
