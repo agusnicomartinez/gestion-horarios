@@ -87,6 +87,8 @@ export default function SupervisorSchedule() {
   const [overrides, setOverrides] = useState<CoverageOverride[]>([])
   const [busy, setBusy] = useState(false)
   const [overflowOpen, setOverflowOpen] = useState(false)
+  const [regenFromOpen, setRegenFromOpen] = useState(false)
+  const [regenFromDate, setRegenFromDate] = useState<string>('')
   const [editingCell, setEditingCell] = useState<{
     employeeId: string
     date: string
@@ -182,12 +184,14 @@ export default function SupervisorSchedule() {
     [categories, departmentId],
   )
 
-  async function onGenerate() {
+  async function onGenerate(fromDate?: string) {
     setBusy(true)
     setViolations([])
+    const partial = !!fromDate
     try {
       let sch = schedule
       let manualEntries: ScheduleEntry[] = []
+      let preservedEntries: ScheduleEntry[] = []
       if (!sch) {
         sch = await db.schedules.insert({
           month: targetMonth,
@@ -202,16 +206,32 @@ export default function SupervisorSchedule() {
         // reflected on the next regenerate. When scoped to a single
         // category, only the entries of that category's employees are
         // wiped — entries of other categories in the same department are
-        // left untouched.
+        // left untouched. Para regeneración parcial sólo se borran y
+        // regeneran los días desde fromDate en adelante; se preserva el
+        // estado publicado anterior a esa fecha.
         const scopedEmpIds = new Set(employees.map((e) => e.id))
         const existing = (await db.scheduleEntries.list()).filter(
           (e) => e.schedule_id === sch!.id && scopedEmpIds.has(e.employee_id),
         )
-        manualEntries = existing.filter((e) => e.source === 'manual')
-        await db.scheduleEntries.removeWhere(
-          (e) => e.schedule_id === sch!.id && scopedEmpIds.has(e.employee_id),
-        )
-        sch = await db.schedules.update(sch.id, { status: 'draft', published_at: null })
+        if (partial) {
+          preservedEntries = existing.filter((e) => e.date < fromDate!)
+          manualEntries = existing.filter(
+            (e) => e.source === 'manual' && e.date >= fromDate!,
+          )
+          await db.scheduleEntries.removeWhere(
+            (e) =>
+              e.schedule_id === sch!.id &&
+              scopedEmpIds.has(e.employee_id) &&
+              e.date >= fromDate!,
+          )
+          // En parcial no cambiamos el status — se mantiene publicado.
+        } else {
+          manualEntries = existing.filter((e) => e.source === 'manual')
+          await db.scheduleEntries.removeWhere(
+            (e) => e.schedule_id === sch!.id && scopedEmpIds.has(e.employee_id),
+          )
+          sch = await db.schedules.update(sch.id, { status: 'draft', published_at: null })
+        }
       }
 
       const prevMonthDate = new Date(fromISO(targetMonth))
@@ -315,12 +335,63 @@ export default function SupervisorSchedule() {
         const catEmpIds = new Set(catEmployees.map((e) => e.id))
         const catApproved = allApproved.filter((r) => catEmpIds.has(r.employee_id))
         const catOverrides = overrides.filter((o) => o.category_id === cat.id)
+        // Para regen parcial: carry viene de las entries preservadas de
+        // este mes (hasta fromDate-1); también contamos días trabajados
+        // y WO ya cumplidos para los empleados de esta categoría.
+        let carryOver: ReturnType<typeof carryOverFromEntries>
+        let priorWorkCountsByEmp: Record<string, number> | undefined
+        let priorWeekendOffEmps: string[] | undefined
+        if (partial) {
+          const catPreserved = preservedEntries.filter((e) =>
+            catEmpIds.has(e.employee_id),
+          )
+          carryOver = carryOverFromEntries(catPreserved, fromDate!)
+          // Contar días trabajados previos (para budget deviation).
+          priorWorkCountsByEmp = {}
+          for (const emp of catEmployees) priorWorkCountsByEmp[emp.id] = 0
+          for (const en of catPreserved) {
+            if (en.shift === 'morning' || en.shift === 'afternoon' ||
+                en.shift === 'night' || en.shift === 'partido') {
+              priorWorkCountsByEmp[en.employee_id] =
+                (priorWorkCountsByEmp[en.employee_id] ?? 0) + 1
+            }
+          }
+          // Detectar empleados con WO completo (sat+sun L) en días previos.
+          const offSet = new Set<string>()
+          for (const en of catPreserved) {
+            const isOff = en.shift === 'off' || en.shift === 'vacation' ||
+                          en.shift === 'personal' || en.shift === 'holiday' ||
+                          en.shift === 'sick'
+            if (isOff) offSet.add(`${en.employee_id}|${en.date}`)
+          }
+          priorWeekendOffEmps = []
+          for (const emp of catEmployees) {
+            // Recorrer días preservados buscando sat+sun off consecutivos.
+            const dates = catPreserved
+              .filter((e) => e.employee_id === emp.id)
+              .map((e) => e.date)
+              .sort()
+            for (const d of dates) {
+              const date = new Date(d)
+              if (date.getDay() !== 6) continue // sábado
+              const next = new Date(date)
+              next.setDate(next.getDate() + 1)
+              const nextIso = toISO(next)
+              if (offSet.has(`${emp.id}|${d}`) && offSet.has(`${emp.id}|${nextIso}`)) {
+                priorWeekendOffEmps.push(emp.id)
+                break
+              }
+            }
+          }
+        } else {
+          carryOver = carryOverFromEntries(prevEntries, targetMonth)
+        }
         const result = generateSchedule({
           monthISO: targetMonth,
           employees: catEmployees,
           approvedRequests: catApproved,
           holidays,
-          carryOver: carryOverFromEntries(prevEntries, targetMonth),
+          carryOver,
           annualWorkHours: settings.annual_work_hours,
           coverage: cat.coverage,
           coverageOverrides: catOverrides,
@@ -328,6 +399,9 @@ export default function SupervisorSchedule() {
           workingDays: cat.working_days ?? 'all',
           holidayStatsByEmp,
           holidaysBudgetByEmp,
+          partialFromDate: partial ? fromDate : undefined,
+          priorWorkCountsByEmp,
+          priorWeekendOffEmps,
         })
         generatedEntries.push(...result.entries)
         allViolations.push(...result.violations)
@@ -579,9 +653,46 @@ export default function SupervisorSchedule() {
         />
       )}
 
+      {regenFromOpen && schedule && (
+        <div className="regen-from-panel">
+          <div className="regen-from-row">
+            <strong>Regenerar desde:</strong>
+            <input
+              type="date"
+              value={regenFromDate}
+              min={targetMonth}
+              max={toISO(
+                new Date(
+                  fromISO(targetMonth).getFullYear(),
+                  fromISO(targetMonth).getMonth() + 1,
+                  0,
+                ),
+              )}
+              onChange={(e) => setRegenFromDate(e.target.value)}
+            />
+            <button
+              disabled={busy || !regenFromDate}
+              onClick={async () => {
+                setRegenFromOpen(false)
+                await onGenerate(regenFromDate)
+              }}
+            >
+              Confirmar
+            </button>
+            <button className="ghost" onClick={() => setRegenFromOpen(false)}>
+              Cancelar
+            </button>
+          </div>
+          <div className="regen-from-hint">
+            Se mantendrán los días anteriores al corte y se generarán de nuevo los
+            días desde esa fecha, tomando en cuenta las solicitudes aprobadas.
+          </div>
+        </div>
+      )}
+
       <div className="action-bar">
         <div className="action-bar-left">
-          <button onClick={onGenerate} disabled={busy || employees.length === 0}>
+          <button onClick={() => onGenerate()} disabled={busy || employees.length === 0}>
             {schedule ? <RefreshCw size={16} /> : <Sparkles size={16} />}
             {busy ? 'Generando…' : schedule ? 'Regenerar' : 'Generar propuesta'}
           </button>
@@ -615,15 +726,40 @@ export default function SupervisorSchedule() {
               {overflowOpen && (
                 <div className="overflow-menu" role="menu">
                   {schedule.status === 'published' && (
-                    <button
-                      className="ghost"
-                      onClick={() => {
-                        setOverflowOpen(false)
-                        onUnpublish()
-                      }}
-                    >
-                      Despublicar
-                    </button>
+                    <>
+                      <button
+                        className="ghost"
+                        onClick={() => {
+                          setOverflowOpen(false)
+                          // Default fecha = hoy si cae en el mes, sino primer día.
+                          const today = toISO(new Date())
+                          const monthStart = targetMonth
+                          const monthEnd = toISO(
+                            new Date(
+                              fromISO(targetMonth).getFullYear(),
+                              fromISO(targetMonth).getMonth() + 1,
+                              0,
+                            ),
+                          )
+                          const def =
+                            today >= monthStart && today <= monthEnd ? today : monthStart
+                          setRegenFromDate(def)
+                          setRegenFromOpen(true)
+                        }}
+                        disabled={busy}
+                      >
+                        Regenerar desde fecha…
+                      </button>
+                      <button
+                        className="ghost"
+                        onClick={() => {
+                          setOverflowOpen(false)
+                          onUnpublish()
+                        }}
+                      >
+                        Despublicar
+                      </button>
+                    </>
                   )}
                   <button
                     className="ghost danger"

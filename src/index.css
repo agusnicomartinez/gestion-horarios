@@ -220,6 +220,33 @@ h2 { font-size: 1.15rem; margin: 0 0 0.5rem; }
   box-shadow: var(--shadow-sm);
   flex-wrap: wrap;
 }
+.regen-from-panel {
+  background: var(--surface);
+  border: 1px solid var(--accent, var(--border));
+  border-radius: var(--radius-lg);
+  padding: 0.75rem;
+  margin-bottom: 0.5rem;
+  box-shadow: var(--shadow-sm);
+}
+.regen-from-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+.regen-from-row input[type="date"] {
+  padding: 0.3rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 0.9rem;
+}
+.regen-from-hint {
+  margin-top: 0.5rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
 .action-bar-left, .action-bar-right {
   display: flex;
   align-items: center;

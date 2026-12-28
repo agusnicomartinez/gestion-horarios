@@ -98,6 +98,21 @@ export interface GenerateInput {
    *  otra forma. Cuenta como día off pagado y no suma al conteo de
    *  rest consecutivo. */
   holidaysBudgetByEmp?: Record<string, number>
+  /** Si está presente, sólo se regeneran los días desde esta fecha
+   *  inclusive hasta el fin del mes. Los días previos quedan a cargo
+   *  del caller (típicamente conservados del cronograma publicado) y
+   *  el carryOver debe reflejar el estado al cierre del día anterior
+   *  a este corte. Útil para re-planificar tras una solicitud nueva
+   *  (baja, licencia, personal) sin tocar los días ya transcurridos. */
+  partialFromDate?: string
+  /** Horas (en días, como `workCounts`) ya trabajadas por cada empleado
+   *  en los días previos al corte. Se suman al conteo del algoritmo
+   *  para calcular desviación de budget mensual correctamente. */
+  priorWorkCountsByEmp?: Record<string, number>
+  /** Fechas en las que el empleado ya tuvo weekend-off completo (sat+sun
+   *  off) en los días previos al corte. Si incluye al empleado, no se le
+   *  intentará asignar otro WO sintético en el rango restante. */
+  priorWeekendOffEmps?: string[]
 }
 
 const DEFAULT_COVERAGE = {
@@ -403,6 +418,10 @@ interface PlanContext {
    *  tiene weekend sintético — ya viene con request aprobado o no entró). */
   weekendIdx: Map<string, number>
   carry: Map<string, CarryStats>
+  /** Empleados que ya tuvieron WO completo antes del rango generado
+   *  (regeneración parcial). Si incluye al empleado, se considera que
+   *  ya tiene WO del mes y no se emite aviso 'no-weekend-rest'. */
+  priorWeekendOffEmps?: Set<string>
 }
 
 function planIsWork(s: PlanState | undefined): boolean {
@@ -1198,7 +1217,12 @@ function assignShifts(
     consecutiveOff.set(e.id, c.consecutiveOff)
   }
   const weekendOffSeen = new Map<string, boolean>()
+  const priorWO = ctx.priorWeekendOffEmps
   for (const e of employees) {
+    if (priorWO?.has(e.id)) {
+      weekendOffSeen.set(e.id, true)
+      continue
+    }
     const idx = ctx.weekendIdx.get(e.id)
     if (idx === undefined || idx < 0) {
       // El empleado puede tener finde por request aprobado — chequear.
@@ -1536,7 +1560,13 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
   const isRestricted = workingDays !== 'all'
 
   const monthDate = fromISO(input.monthISO)
-  const days = eachDayInMonth(monthDate)
+  const allMonthDays = eachDayInMonth(monthDate)
+  // Si partialFromDate está presente, restringimos el rango a
+  // [partialFromDate, fin de mes]. Útil para "re-generar desde una
+  // fecha" sobre un cronograma publicado sin tocar los días previos.
+  const days = input.partialFromDate
+    ? allMonthDays.filter((d) => toISO(d) >= input.partialFromDate!)
+    : allMonthDays
   const daysISO = days.map(toISO)
   const N = days.length
 
@@ -1687,8 +1717,10 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
   }
 
   // Asignar findes libres sintéticos
+  const priorWO = new Set(input.priorWeekendOffEmps ?? [])
+  const employeesNeedingWO = input.employees.filter((e) => !priorWO.has(e.id))
   const { weekendIdx, synthetic, missing } = assignWeekendOffs(
-    input.employees,
+    employeesNeedingWO,
     weekends,
     input.approvedRequests,
     daysISO,
@@ -1805,6 +1837,7 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
     plans,
     weekendIdx,
     carry,
+    priorWeekendOffEmps: priorWO,
   }
   coordinatePlans(ctx, input.employees)
 
@@ -1865,9 +1898,12 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
   // Control de horas anuales (warning blando)
   if (input.annualWorkHours && input.annualWorkHours > 0) {
     const monthlyBaseline = input.annualWorkHours / 12
-    const monthDays = N
+    // Para regeneración parcial: el mes completo sigue siendo el mes
+    // calendario, no sólo el rango generado.
+    const monthDays = allMonthDays.length
+    const priorWC = input.priorWorkCountsByEmp ?? {}
     for (const e of input.employees) {
-      const worked = phase3.workCounts.get(e.id) ?? 0
+      const worked = (phase3.workCounts.get(e.id) ?? 0) + (priorWC[e.id] ?? 0)
       const workedHours = worked * HOURS_PER_SHIFT
       const offRequestDays = phase3.entries.filter(
         (x) =>
