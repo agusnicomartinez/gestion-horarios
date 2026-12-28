@@ -1305,6 +1305,7 @@ function collapseOverCover(
   const N = daysISO.length
   const minCycle = convention.min_consecutive_work_days
   const minRest = convention.min_rest_days
+  const maxRest = convention.max_rest_days
   const byEmpDay = new Map<string, Omit<ScheduleEntry, 'id' | 'schedule_id'>>()
   for (const en of entries) byEmpDay.set(`${en.employee_id}|${en.date}`, en)
   const getEntry = (empId: string, d: number) =>
@@ -1349,8 +1350,10 @@ function collapseOverCover(
         if (next && isWork(next.shift)) continue
         // El día anterior debe haber sido work (si no, no estamos
         // reduciendo coverage realmente; con stretch >= minCycle, ya lo es).
-        // El nuevo rest resultante debe cumplir min_rest (contar off
-        // consecutivos a partir de d inclusive).
+        // El nuevo rest resultante debe cumplir min_rest y NO exceder
+        // max_rest. Contar off consecutivos a partir de d inclusive y
+        // también hacia atrás (si acabamos de terminar un rest, al
+        // convertir no agregamos atrás — el rest empieza en d).
         let newRest = 1
         for (let k = d + 1; k < N; k++) {
           const e = getEntry(emp.id, k)
@@ -1358,6 +1361,7 @@ function collapseOverCover(
           newRest++
         }
         if (newRest < minRest) continue
+        if (newRest > maxRest) continue // violaría max_rest
         cands.push({ emp, stretch })
       }
       // Preferir el stretch más largo (más días ya trabajados).
