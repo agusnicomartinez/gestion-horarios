@@ -602,30 +602,45 @@ function offsetCandidates(convention: ConventionSettings): number[] {
  *  Cuanto menor, mejor. */
 function planScore(
   plan: PlanState[],
+  emp: Employee,
+  coverByShiftSoFar: ReadonlyArray<Record<WorkShift, number>>,
   workCountSoFar: number[],
   demand: DailyDemand[],
   convention?: ConventionSettings,
 ): number {
   let score = 0
+  const empShifts = (emp.shifts ?? ['morning', 'afternoon']) as WorkShift[]
+  const share = empShifts.length > 0 ? 1 / empShifts.length : 0
   for (let d = 0; d < plan.length; d++) {
-    const work = (planIsWork(plan[d]) ? 1 : 0) + workCountSoFar[d]
-    if (work < demand[d].minTotal) {
-      // Penalizar fuerte los días con shortage residual.
-      score += (demand[d].minTotal - work) * 100
+    const isWorkHere = planIsWork(plan[d])
+    const workTotal = (isWorkHere ? 1 : 0) + workCountSoFar[d]
+    // Prioridad #2: penalización fuerte por shortage POR SHIFT para los
+    // shifts que este empleado puede cubrir. Si está rest y hay un shift
+    // suyo con hueco, es un plan mal elegido.
+    for (const sh of empShifts) {
+      const dem = demand[d][sh]
+      if (dem.min <= 0) continue
+      const coverProj = (coverByShiftSoFar[d][sh] ?? 0) + (isWorkHere ? share : 0)
+      if (coverProj < dem.min) {
+        // Déficit proyectado en un shift que este emp SÍ cubre.
+        score += (dem.min - coverProj) * 200
+      }
+      // Over-cover (prioridad más baja del usuario): penalización leve.
+      if (dem.max !== null && coverProj > dem.max) {
+        score += (coverProj - dem.max) * 5
+      }
+    }
+    // Penalización global por shortage/over-cover total (back-compat para
+    // señales que no se capturan por shift, p. ej. demanda sumada).
+    if (workTotal < demand[d].minTotal) {
+      score += (demand[d].minTotal - workTotal) * 100
     }
     const maxTotal = demand[d].maxTotal
-    if (maxTotal !== null && work > maxTotal) {
-      score += (work - maxTotal) * 10
-    } else if (maxTotal === null && work > demand[d].minTotal) {
-      // Sin max explícito: igual penalizar levemente el exceso para
-      // forzar al algoritmo a distribuir trabajos (escalonar ciclos)
-      // en vez de amontonar a todos los empleados los mismos días.
-      score += (work - demand[d].minTotal) * 1
+    if (maxTotal !== null && workTotal > maxTotal) {
+      score += (workTotal - maxTotal) * 10
     }
   }
   // Penalizar short-stretch del propio plan (ciclos < min_consecutive_work_days).
-  // Cuenta cada run de work consecutivo que termina corto. Peso alto para
-  // dominar sobre over-cover y disuadir planes que generen avisos.
   if (convention) {
     const minCycle = convention.min_consecutive_work_days
     const addShort = (run: number) => {
@@ -1465,7 +1480,7 @@ function assignShifts(
         // Mientras estemos bajo el mínimo, intentamos colocar a alguien
         // aunque tengamos que tirar de un 'rest' planeado (urgente).
         const urgent = placed < dem.min
-        const pick = pickShiftCandidate(
+        let pick = pickShiftCandidate(
           shift,
           workEmps,
           employees,
@@ -1480,6 +1495,27 @@ function assignShifts(
           stretchDay,
           consecutiveOff,
         )
+        if (!pick && urgent) {
+          // Prioridad usuario: shortage (#2) > min_rest (#3). Reintentar
+          // relajando restRespectaMin — aceptamos dejar un rest corto si
+          // eso evita un día sin cobertura.
+          pick = pickShiftCandidate(
+            shift,
+            workEmps,
+            employees,
+            dailyAssignment,
+            dailyAssignmentSource,
+            lastShift,
+            totalByShift,
+            ctx.convention,
+            urgent,
+            isHoliday,
+            holidaysOffByEmp,
+            stretchDay,
+            consecutiveOff,
+            true,
+          )
+        }
         if (!pick) break
         dailyAssignment.set(pick.id, shift)
         dailyAssignmentSource.set(pick.id, 'auto')
@@ -1649,6 +1685,7 @@ function pickShiftCandidate(
   holidaysOffByEmp: Map<string, number>,
   stretchDayByEmp: Map<string, number>,
   consecutiveOffByEmp: Map<string, number>,
+  relaxMinRest: boolean = false,
 ): Employee | null {
   // Candidatos: empleados con 'work' planeado todavía sin asignar.
   // Filtrar también los que ya llegaron a max_consecutive_work_days
@@ -1662,6 +1699,7 @@ function pickShiftCandidate(
   // dejándole un descanso corto). stretchDay=0 y consecutiveOff<minR
   // indica que acaba de empezar a descansar.
   const restRespectaMin = (e: Employee): boolean => {
+    if (relaxMinRest) return true
     const sd = stretchDayByEmp.get(e.id) ?? 0
     if (sd > 0) return true // sigue en stretch, no es rest
     const co = consecutiveOffByEmp.get(e.id) ?? 0
@@ -1962,10 +2000,19 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
     const fa = flex(ca)
     const fb = flex(cb)
     if (fa !== fb) return fa - fb
+    // Especialistas (menos shifts posibles) primero: ellos definen qué
+    // shift cubren fijo y los polivalentes se acomodan alrededor.
+    const na = (a.shifts ?? ['morning', 'afternoon']).length
+    const nb = (b.shifts ?? ['morning', 'afternoon']).length
+    if (na !== nb) return na - nb
     return a.id.localeCompare(b.id)
   })
 
   const workCountSoFar = new Array(N).fill(0)
+  const coverByShiftSoFar: Record<WorkShift, number>[] = Array.from(
+    { length: N },
+    () => ({ morning: 0, afternoon: 0, night: 0, partido: 0 }),
+  )
   for (const e of empOrder) {
     const fixed = fixedByEmp.get(e.id)!
     const baseCarry = carry.get(e.id)!
@@ -2001,7 +2048,7 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
       for (const cap of firstStretchCaps) {
         const plan = generatePersonalPlan(e, baseCarry, fixed, convention, delay, cap, empHolidayBudget)
         if (!validatePlan(plan, baseCarry, convention)) continue
-        const sc = planScore(plan, workCountSoFar, demand, convention)
+        const sc = planScore(plan, e, coverByShiftSoFar, workCountSoFar, demand, convention)
         if (sc < bestScore) {
           bestScore = sc
           bestPlan = plan
@@ -2012,7 +2059,14 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
       bestPlan = generatePersonalPlan(e, baseCarry, fixed, convention, 0, IDEAL_STRETCH, empHolidayBudget)
     }
     plans.set(e.id, bestPlan)
-    for (let d = 0; d < N; d++) if (planIsWork(bestPlan[d])) workCountSoFar[d]++
+    const empShifts = (e.shifts ?? ['morning', 'afternoon']) as WorkShift[]
+    const share = empShifts.length > 0 ? 1 / empShifts.length : 0
+    for (let d = 0; d < N; d++) {
+      if (planIsWork(bestPlan[d])) {
+        workCountSoFar[d]++
+        for (const sh of empShifts) coverByShiftSoFar[d][sh] += share
+      }
+    }
   }
 
   // Coordinación: ajustar planes para mejorar cobertura global.
@@ -2061,11 +2115,11 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
     carry,
     convention,
   )
-  // Post-pass 3: colapsar over-cover. Si un shift tiene más cobertura
-  // que su max en un día, mover un empleado "extra" a off siempre que
-  // ya cumpla min_consecutive_work_days y no deje un rest de 1 día
-  // aislado.
-  collapseOverCover(
+  // Post-pass 3: fix rests demasiado cortos (< min_rest_days). Según
+  // prioridad del usuario (min_rest > over-cover), lo corremos antes
+  // de colapsar over-cover. Si causa shortage, el check interno lo
+  // bloquea (shortage es prioridad más alta que min_rest).
+  fixShortRests(
     phase3.entries,
     input.employees,
     daysISO,
@@ -2073,12 +2127,11 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
     carry,
     convention,
   )
-  // Post-pass 4: fix rests demasiado cortos (< min_rest_days). Si un
-  // empleado terminó con un rest aislado por efecto de un urgent-pull
-  // intermedio, intentamos convertir un día work adyacente en off
-  // para extender el rest a min_rest_days (siempre que no cause
-  // shortage en demand min).
-  fixShortRests(
+  // Post-pass 4: colapsar over-cover. Si un shift tiene más cobertura
+  // que su max en un día, mover un empleado "extra" a off siempre que
+  // ya cumpla min_consecutive_work_days y no deje un rest de 1 día
+  // aislado. Es la prioridad más baja del usuario, por eso último.
+  collapseOverCover(
     phase3.entries,
     input.employees,
     daysISO,
