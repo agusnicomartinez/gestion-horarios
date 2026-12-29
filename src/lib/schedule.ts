@@ -61,6 +61,11 @@ const IDEAL_REST = 2
 const STRETCH_AFTER_FULL = 5
 /** Iteraciones máximas de la coordinación entre planes. */
 const COORDINATION_MAX_PASSES = 20
+/** Umbral de desbalance por turno: si un polivalente acumula más días
+ *  de un shift que el min del pool por este margen, el balance pisa
+ *  continuidad y mid-stretch. Mantiene continuidad cuando el reparto
+ *  está relativamente parejo. */
+const BALANCE_GAP = 8
 
 export interface GenerateInput {
   monthISO: string
@@ -1876,6 +1881,18 @@ function pickShiftCandidate(
   }
   if (pool.length === 0) return null
 
+  // Para el balance con gatillo: necesitamos el mínimo acumulado de
+  // este shift entre los POLIVALENTES del pool (los especialistas ya
+  // ganan por aS/bS y no deben contar como piso de balance).
+  let minTotalInPool = Infinity
+  for (const e of pool) {
+    const isPoly = (e.shifts ?? ['morning', 'afternoon']).length > 1
+    if (!isPoly) continue
+    const t = totalByShift.get(e.id)![shift]
+    if (t < minTotalInPool) minTotalInPool = t
+  }
+  if (minTotalInPool === Infinity) minTotalInPool = 0
+
   pool.sort((a, b) => {
     const aS = (a.shifts ?? ['morning', 'afternoon']).length === 1 ? 0 : 1
     const bS = (b.shifts ?? ['morning', 'afternoon']).length === 1 ? 0 : 1
@@ -1887,6 +1904,17 @@ function pickShiftCandidate(
       const aH = holidaysOffByEmp.get(a.id) ?? 0
       const bH = holidaysOffByEmp.get(b.id) ?? 0
       if (aH !== bH) return bH - aH // mayor acumulado primero
+    }
+    // Balance con gatillo: si uno de los dos acumula muchos más días
+    // de este turno que el min del pool (diferencia >= BALANCE_GAP),
+    // pisa continuidad y mid-stretch para que el que menos tiene gane.
+    // Evita que el "T secundario" se cargue siempre al mismo polivalente.
+    const aT = totalByShift.get(a.id)![shift]
+    const bT = totalByShift.get(b.id)![shift]
+    const aDelta = aT - minTotalInPool
+    const bDelta = bT - minTotalInPool
+    if (aDelta >= BALANCE_GAP || bDelta >= BALANCE_GAP) {
+      if (aT !== bT) return aT - bT
     }
     // Preferir empleados mid-stretch sobre empleados que arrancan ciclo
     // fresco. Si el especialista de este turno descansa, mejor que lo
@@ -1909,9 +1937,7 @@ function pickShiftCandidate(
       const bPrev = lastWorkShiftByEmp.get(b.id) === shift ? 0 : 1
       if (aPrev !== bPrev) return aPrev - bPrev
     }
-    const aT = totalByShift.get(a.id)![shift]
-    const bT = totalByShift.get(b.id)![shift]
-    if (aT !== bT) return aT - bT // balance por turno
+    if (aT !== bT) return aT - bT // balance por turno (desempate suave)
     return 0
   })
   return pool[0]
