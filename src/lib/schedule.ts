@@ -518,12 +518,38 @@ function generatePersonalPlan(
       if (futureRest > maxR) restWouldOverflow = true
     }
 
+    // Lookahead para evitar short-stretch inmediato: si arrancamos un
+    // nuevo stretch hoy y los próximos min_cycle-1 días están forzados
+    // a rest (weekend-off / off-request), el stretch quedaría corto.
+    // Preferir rest hoy (si restDay < maxR, hay margen). Resuelve
+    // casos como "viernes work → sábado/domingo weekend-off".
+    let shortStretchForced = false
+    if (
+      stretchDay === 0 &&
+      restDay < convention.max_rest_days &&
+      !restWouldOverflow
+    ) {
+      let blockedAhead = 0
+      for (let k = d + 1; k < N && blockedAhead < convention.min_consecutive_work_days - 1; k++) {
+        if (fixed[k] === 'weekend-off' || fixed[k] === 'off-request') {
+          blockedAhead += 1
+        } else {
+          break
+        }
+      }
+      if (blockedAhead > 0 && blockedAhead >= convention.min_consecutive_work_days - 1) {
+        shortStretchForced = true
+      }
+    }
+
     let decision: 'work' | 'rest'
     if (stretchDay >= maxS) {
       decision = 'rest'
     } else if (stretchDay >= 1 && stretchDay < convention.min_consecutive_work_days) {
       decision = 'work'
     } else if (stretchDay === 0 && restDay < minR) {
+      decision = 'rest'
+    } else if (shortStretchForced) {
       decision = 'rest'
     } else if (restWouldOverflow) {
       // Prioridad del usuario: preferimos work antes que F sintético.
@@ -985,6 +1011,19 @@ function extendShortStretches(
     const leftRun = countWorkFrom(emp.id, d - 1, -1)
     const rightRun = countWorkFrom(emp.id, d + 1, 1)
     if (leftRun + 1 + rightRun > maxS) return false
+    // Regla DURA 12h: poner `shift` en d no puede romper min_hours_between_shifts
+    // con el día anterior (si es work) ni con el día siguiente (si es work).
+    const partidoStart = emp.partido_start_hour ?? DEFAULT_PARTIDO_START
+    const prev = getEntry(emp.id, d - 1)
+    if (prev && isWorkShift(prev.shift)) {
+      if (!canTransition(prev.shift, shift, convention.min_hours_between_shifts, partidoStart))
+        return false
+    }
+    const next = getEntry(emp.id, d + 1)
+    if (next && isWorkShift(next.shift)) {
+      if (!canTransition(shift, next.shift, convention.min_hours_between_shifts, partidoStart))
+        return false
+    }
     // Regla dura rest_after_max_stretch: si inmediatamente antes de d
     // hay un run de off que termina un stretch == max_consecutive_work_days,
     // ese rest debe tener al menos rest_after_max_stretch días. Convertir
@@ -1430,6 +1469,14 @@ function assignShifts(
   // lastShift por empleado (para la regla 12h dentro del mes)
   const lastShift = new Map<string, Shift>()
   for (const e of employees) lastShift.set(e.id, ctx.carry.get(e.id)!.lastShift)
+  // lastWorkShift: último turno de TRABAJO (no se resetea en rest). Se usa
+  // para preferencia de continuidad después de un descanso: si venías
+  // haciendo T, al volver de L L preferimos seguir en T.
+  const lastWorkShift = new Map<string, Shift>()
+  for (const e of employees) {
+    const c = ctx.carry.get(e.id)!
+    lastWorkShift.set(e.id, isWorkShift(c.lastShift) ? c.lastShift : 'off')
+  }
   // Totales por turno para balance.
   const totalByShift = new Map<string, Record<WorkShift, number>>()
   for (const e of employees) {
@@ -1537,6 +1584,8 @@ function assignShifts(
           stretchDay,
           consecutiveOff,
           lastStretchLenByEmp,
+          false,
+          lastWorkShift,
         )
         if (!pick && urgent) {
           // Prioridad usuario: shortage (#2) > min_rest (#3). Reintentar
@@ -1559,6 +1608,7 @@ function assignShifts(
             consecutiveOff,
             lastStretchLenByEmp,
             true,
+            lastWorkShift,
           )
         }
         if (!pick) break
@@ -1613,11 +1663,14 @@ function assignShifts(
         continue
       }
       const last = lastShift.get(e.id) ?? 'off'
+      const lastW = lastWorkShift.get(e.id) ?? 'off'
       const partidoStart = e.partido_start_hour ?? DEFAULT_PARTIDO_START
-      // Orden de prueba: turno donde tiene continuidad → morning
-      // (growable por defecto) → cualquier otro que permita 12h.
+      // Orden de prueba: turno donde tiene continuidad intra-stretch →
+      // último turno de trabajo previo al rest → morning (growable por
+      // defecto) → cualquier otro que permita 12h.
       const order: WorkShift[] = []
       if (isWorkShift(last) && shiftAllowed(e, last)) order.push(last)
+      if (isWorkShift(lastW) && !order.includes(lastW) && shiftAllowed(e, lastW)) order.push(lastW)
       for (const s of ['morning', 'afternoon', 'night', 'partido'] as WorkShift[]) {
         if (!order.includes(s) && shiftAllowed(e, s)) order.push(s)
       }
@@ -1675,6 +1728,7 @@ function assignShifts(
         const tot = totalByShift.get(e.id)!
         tot[final] += 1
         lastShift.set(e.id, final)
+        lastWorkShift.set(e.id, final)
         stretchDay.set(e.id, (stretchDay.get(e.id) ?? 0) + 1)
         consecutiveOff.set(e.id, 0)
         // Si es weekend (sat o sun) y forma parte de un finde, marcamos
@@ -1756,6 +1810,7 @@ function pickShiftCandidate(
   consecutiveOffByEmp: Map<string, number>,
   lastStretchLenByEmp: Map<string, number>,
   relaxMinRest: boolean = false,
+  lastWorkShiftByEmp?: Map<string, Shift>,
 ): Employee | null {
   // Candidatos: empleados con 'work' planeado todavía sin asignar.
   // Filtrar también los que ya llegaron a max_consecutive_work_days
@@ -1841,9 +1896,19 @@ function pickShiftCandidate(
     const aMid = (stretchDayByEmp.get(a.id) ?? 0) > 0 ? 0 : 1
     const bMid = (stretchDayByEmp.get(b.id) ?? 0) > 0 ? 0 : 1
     if (aMid !== bMid) return aMid - bMid // mid-stretch gana a fresh
+    // Continuidad intra-stretch: si el emp ya está en este shift hoy/ayer
+    // sin rest, gana.
     const aCont = lastShift.get(a.id) === shift ? 0 : 1
     const bCont = lastShift.get(b.id) === shift ? 0 : 1
     if (aCont !== bCont) return aCont - bCont
+    // Continuidad post-rest: si el emp venía trabajando este shift antes
+    // del último descanso, preferirlo sobre uno que cambie de turno.
+    // Reduce cambios T→L→M visualmente molestos sin afectar reglas duras.
+    if (lastWorkShiftByEmp) {
+      const aPrev = lastWorkShiftByEmp.get(a.id) === shift ? 0 : 1
+      const bPrev = lastWorkShiftByEmp.get(b.id) === shift ? 0 : 1
+      if (aPrev !== bPrev) return aPrev - bPrev
+    }
     const aT = totalByShift.get(a.id)![shift]
     const bT = totalByShift.get(b.id)![shift]
     if (aT !== bT) return aT - bT // balance por turno

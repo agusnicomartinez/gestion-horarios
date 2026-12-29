@@ -1,6 +1,13 @@
 import { useEffect, useMemo, useState } from 'react'
 import { db } from '../../lib/db'
-import type { Category, DayRequest, Department, Employee, RequestType } from '../../types/database'
+import type {
+  Category,
+  DayRequest,
+  Department,
+  Employee,
+  GlobalSettings,
+  RequestType,
+} from '../../types/database'
 import { eachDayInMonth, fromISO, toISO } from '../../lib/dates'
 import { addDays, format } from 'date-fns'
 
@@ -35,6 +42,7 @@ export default function Calendar() {
   const [view, setView] = useState<ViewMode>('single')
   const [year, setYear] = useState(new Date().getFullYear())
   const [requests, setRequests] = useState<DayRequest[]>([])
+  const [settings, setSettings] = useState<GlobalSettings | null>(null)
   const [modal, setModal] = useState<ModalState | null>(null)
   const [busy, setBusy] = useState(false)
 
@@ -47,6 +55,7 @@ export default function Calendar() {
     setCategories(cs)
     if (!scope && ds.length > 0) setScope(`dept:${ds[0].id}`)
     setRequests(await db.dayRequests.list())
+    setSettings(await db.settings.get())
   }
 
   const employees = useMemo(() => {
@@ -124,10 +133,77 @@ export default function Calendar() {
     }
   }
 
+  function annualLimitFor(type: RequestType): number | null {
+    if (!settings) return null
+    switch (type) {
+      case 'vacation': return settings.vacation_days_per_year ?? null
+      case 'personal': return settings.personal_days_per_year ?? null
+      case 'holiday': return settings.holiday_days_per_year ?? null
+      case 'sick': return null
+    }
+  }
+
+  function countDaysInYear(startISO: string, endISO: string, year: number): number {
+    const yearStart = `${year}-01-01`
+    const yearEnd = `${year}-12-31`
+    const s = startISO > yearStart ? startISO : yearStart
+    const e = endISO < yearEnd ? endISO : yearEnd
+    if (e < s) return 0
+    return Math.round((fromISO(e).getTime() - fromISO(s).getTime()) / 86400000) + 1
+  }
+
+  /** Devuelve mensaje de error si la nueva solicitud excede el límite anual
+   *  del convenio para alguno de los años que abarca; null si es válida. */
+  function validateAnnualLimit(
+    empId: string,
+    type: RequestType,
+    startISO: string,
+    endISO: string,
+    excludeReqId?: string,
+  ): string | null {
+    const limit = annualLimitFor(type)
+    if (limit == null) return null
+    const years = new Set<number>()
+    for (let y = Number(startISO.slice(0, 4)); y <= Number(endISO.slice(0, 4)); y++) {
+      years.add(y)
+    }
+    for (const y of years) {
+      let used = 0
+      for (const r of requests) {
+        if (r.employee_id !== empId) continue
+        if (r.status !== 'approved') continue
+        if (r.type !== type) continue
+        if (excludeReqId && r.id === excludeReqId) continue
+        used += countDaysInYear(r.start_date, r.end_date, y)
+      }
+      const nuevos = countDaysInYear(startISO, endISO, y)
+      const total = used + nuevos
+      if (total > limit) {
+        const label = type === 'vacation' ? 'vacaciones'
+          : type === 'personal' ? 'días personales'
+          : 'festivos'
+        return `Excede el límite del convenio: ${total} ${label} en ${y} (máximo ${limit}). ` +
+          `Ya hay ${used} aprobado(s), esta solicitud agrega ${nuevos}.`
+      }
+    }
+    return null
+  }
+
   async function onSave() {
     if (!modal) return
     if (modal.end < modal.start) {
       alert('La fecha "Hasta" debe ser igual o posterior a "Desde".')
+      return
+    }
+    const err = validateAnnualLimit(
+      modal.employeeId,
+      modal.type,
+      modal.start,
+      modal.end,
+      modal.existingId,
+    )
+    if (err) {
+      alert(err)
       return
     }
     setBusy(true)
