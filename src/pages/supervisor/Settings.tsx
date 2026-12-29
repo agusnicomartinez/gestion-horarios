@@ -586,65 +586,6 @@ export default function Settings() {
       </div>
 
       <div className="card">
-        <h2>Festivos</h2>
-        <div className="inline-form" style={{ marginBottom: '0.5rem' }}>
-          <label>Importar año:</label>
-          <input
-            type="number"
-            min={2020}
-            max={2050}
-            value={importYear}
-            onChange={(e) => setImportYear(Number(e.target.value))}
-            style={{ width: 90 }}
-          />
-          <button type="button" onClick={onPreviewImport} disabled={importBusy}>
-            {importBusy ? 'Cargando…' : 'Importar España (Cataluña)'}
-          </button>
-        </div>
-        {importError && (
-          <div className="muted small" style={{ color: 'crimson' }}>
-            Error importando: {importError}. Verificá tu conexión e intentá de nuevo.
-          </div>
-        )}
-        {importPreview && (
-          <div className="card" style={{ background: 'rgba(0,0,0,0.04)' }}>
-            <div className="muted small">
-              Vista previa — {importPreview.length} festivos para {importYear}:
-            </div>
-            <ul className="list" style={{ maxHeight: 200, overflow: 'auto' }}>
-              {importPreview.map((h) => {
-                const existing = holidays.some((x) => x.date === h.date)
-                return (
-                  <li key={h.date} className="row">
-                    <div>
-                      <strong>{h.date}</strong>
-                      <div className="muted small">
-                        {h.name} {existing && <em>(ya cargado)</em>}
-                      </div>
-                    </div>
-                  </li>
-                )
-              })}
-            </ul>
-            <div className="actions">
-              <button type="button" onClick={onConfirmImport} disabled={importBusy}>
-                Confirmar e importar
-              </button>
-              <button type="button" className="link" onClick={() => setImportPreview(null)}>
-                Cancelar
-              </button>
-            </div>
-          </div>
-        )}
-        <form onSubmit={onAddHoliday} className="inline-form" style={{ marginTop: '0.75rem' }}>
-          <input type="date" value={newDate} onChange={(e) => setNewDate(e.target.value)} required />
-          <input
-            placeholder="Descripción"
-            value={newDescription}
-            onChange={(e) => setNewDescription(e.target.value)}
-          />
-          <button type="submit">+ Añadir manual</button>
-        </form>
         {(() => {
           const years = [...new Set(holidays.map((h) => Number(h.date.slice(0, 4))))].sort((a, b) => b - a)
           const filtered = viewYear === 'all'
@@ -658,44 +599,150 @@ export default function Settings() {
           }
           const sortedYears = [...byYear.keys()].sort((a, b) => b - a)
           return (
-            <div style={{ marginTop: '0.75rem' }}>
-              <div className="inline-form" style={{ marginBottom: '0.5rem' }}>
-                <label>Ver año:</label>
-                <select
-                  value={viewYear}
-                  onChange={(e) => setViewYear(e.target.value === 'all' ? 'all' : Number(e.target.value))}
-                >
-                  {years.map((y) => (
-                    <option key={y} value={y}>{y} ({holidays.filter((h) => h.date.startsWith(String(y))).length})</option>
-                  ))}
-                  <option value="all">Todos ({holidays.length})</option>
-                </select>
-                {holidays.length === 0 && <span className="muted small">Sin festivos cargados.</span>}
-              </div>
-              {sortedYears.map((year) => {
-                const list = byYear.get(year)!
-                return (
-                  <div key={year} style={{ marginBottom: '0.75rem' }}>
-                    {viewYear === 'all' && (
-                      <h3 style={{ margin: '0.5rem 0 0.25rem', fontSize: '0.95rem' }}>
-                        {year} <span className="muted small">({list.length})</span>
-                      </h3>
-                    )}
-                    <ul className="list">
-                      {list.map((h) => (
-                        <li key={h.id} className="row">
-                          <div>
-                            <strong>{h.date}</strong>
-                            <div className="muted small">{h.description || '—'}</div>
-                          </div>
-                          <button className="link danger" onClick={() => onRemoveHoliday(h.id)}>Eliminar</button>
-                        </li>
+            <>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '1rem',
+                  marginBottom: '0.75rem',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <h2 style={{ margin: 0 }}>Festivos</h2>
+                {holidays.length > 0 && (
+                  <div className="inline-form" style={{ margin: 0 }}>
+                    <label>Ver año:</label>
+                    <select
+                      value={viewYear}
+                      onChange={(e) => setViewYear(e.target.value === 'all' ? 'all' : Number(e.target.value))}
+                    >
+                      {years.map((y) => (
+                        <option key={y} value={y}>{y} ({holidays.filter((h) => h.date.startsWith(String(y))).length})</option>
                       ))}
-                    </ul>
+                      <option value="all">Todos ({holidays.length})</option>
+                    </select>
                   </div>
-                )
-              })}
-            </div>
+                )}
+              </div>
+
+              {holidays.length === 0 ? (
+                <p className="muted">
+                  Sin festivos cargados. Usá <strong>Importar</strong> o <strong>Añadir manual</strong> abajo para empezar.
+                </p>
+              ) : (
+                sortedYears.map((year) => {
+                  const list = byYear.get(year)!
+                  return (
+                    <div key={year} style={{ marginBottom: '0.75rem' }}>
+                      {viewYear === 'all' && (
+                        <h3 style={{ margin: '0.5rem 0 0.25rem', fontSize: '0.95rem' }}>
+                          {year} <span className="muted small">({list.length})</span>
+                        </h3>
+                      )}
+                      <ul className="list">
+                        {list.map((h) => (
+                          <li key={h.id} className="row">
+                            <div>
+                              <strong>{h.date}</strong>
+                              <div className="muted small">{h.description || '—'}</div>
+                            </div>
+                            <button className="link danger" onClick={() => onRemoveHoliday(h.id)}>Eliminar</button>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )
+                })
+              )}
+
+              <hr style={{ border: 'none', borderTop: '1px solid rgba(255,255,255,0.08)', margin: '1rem 0 0.75rem' }} />
+
+              <details style={{ marginBottom: '0.5rem' }}>
+                <summary style={{ cursor: 'pointer', padding: '0.25rem 0', fontWeight: 500 }}>
+                  Importar festivos oficiales del año
+                </summary>
+                <div style={{ paddingLeft: '1rem', marginTop: '0.5rem' }}>
+                  <p className="muted small" style={{ marginTop: 0 }}>
+                    Trae los festivos nacionales y de Cataluña (incluye La Mercè) desde el calendario oficial.
+                  </p>
+                  <div className="inline-form">
+                    <label>Año:</label>
+                    <input
+                      type="number"
+                      min={2020}
+                      max={2050}
+                      value={importYear}
+                      onChange={(e) => setImportYear(Number(e.target.value))}
+                      style={{ width: 90 }}
+                    />
+                    <button type="button" onClick={onPreviewImport} disabled={importBusy}>
+                      {importBusy ? 'Cargando…' : 'Importar España (Cataluña)'}
+                    </button>
+                  </div>
+                  {importError && (
+                    <div className="muted small" style={{ color: 'crimson', marginTop: '0.5rem' }}>
+                      Error: {importError}
+                    </div>
+                  )}
+                  {importPreview && (
+                    <div
+                      style={{
+                        marginTop: '0.75rem',
+                        padding: '0.75rem',
+                        background: 'rgba(255,255,255,0.03)',
+                        borderRadius: '6px',
+                      }}
+                    >
+                      <div className="muted small">
+                        Vista previa — {importPreview.length} festivos para {importYear}:
+                      </div>
+                      <ul className="list" style={{ maxHeight: 200, overflow: 'auto' }}>
+                        {importPreview.map((h) => {
+                          const existing = holidays.some((x) => x.date === h.date)
+                          return (
+                            <li key={h.date} className="row">
+                              <div>
+                                <strong>{h.date}</strong>
+                                <div className="muted small">
+                                  {h.name} {existing && <em>(ya cargado)</em>}
+                                </div>
+                              </div>
+                            </li>
+                          )
+                        })}
+                      </ul>
+                      <div className="actions">
+                        <button type="button" onClick={onConfirmImport} disabled={importBusy}>
+                          Confirmar e importar
+                        </button>
+                        <button type="button" className="link" onClick={() => setImportPreview(null)}>
+                          Cancelar
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </details>
+
+              <details>
+                <summary style={{ cursor: 'pointer', padding: '0.25rem 0', fontWeight: 500 }}>
+                  Añadir festivo manualmente
+                </summary>
+                <div style={{ paddingLeft: '1rem', marginTop: '0.5rem' }}>
+                  <form onSubmit={onAddHoliday} className="inline-form">
+                    <input type="date" value={newDate} onChange={(e) => setNewDate(e.target.value)} required />
+                    <input
+                      placeholder="Descripción"
+                      value={newDescription}
+                      onChange={(e) => setNewDescription(e.target.value)}
+                    />
+                    <button type="submit">+ Añadir</button>
+                  </form>
+                </div>
+              </details>
+            </>
           )
         })()}
       </div>
