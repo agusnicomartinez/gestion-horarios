@@ -131,6 +131,14 @@ export interface GenerateInput {
    *  acumulado anual, no solo intra-mes. Sin este dato el reparto se
    *  reinicia cada mes y un polivalente puede acumular todas las T. */
   shiftHistoryByEmp?: Record<string, Partial<Record<WorkShift, number>>>
+  /** Días de trabajo ya acumulados por cada empleado en los meses
+   *  previos del año en curso. Se usa junto con annualWorkHours para
+   *  controlar que nadie termine el año por encima del convenio:
+   *  cada mes se calcula un budget de días proporcional al día del año
+   *  que cubre el mes, descontando lo ya trabajado. Si el emp va por
+   *  encima del prorrateo, fase 2 prefiere rest y fase 3 lo elige
+   *  menos para cubrir shifts. */
+  priorAnnualWorkDaysByEmp?: Record<string, number>
 }
 
 const DEFAULT_COVERAGE = {
@@ -482,11 +490,13 @@ function generatePersonalPlan(
   delayDays: number,
   firstStretchCap: number = IDEAL_STRETCH,
   _holidaysAvailable: number = 0,
+  monthlyWorkDayBudget: number = Infinity,
 ): PlanState[] {
   const N = fixed.length
   const plan: PlanState[] = new Array(N)
   let stretchDay = carry.stretchDay
   let restDay = carry.consecutiveOff
+  let workDaysPlanned = 0
   let lastStretchLen = carry.lastStretchLength
   let delayLeft = stretchDay > 0 ? 0 : delayDays
   let isFirstStretch = carry.stretchDay === 0
@@ -559,6 +569,17 @@ function generatePersonalPlan(
       }
     }
 
+    // Budget anual: si el empleado ya trabajó lo que le toca hasta
+    // este punto del año (horas anuales prorrateadas), preferir rest
+    // cuando sea seguro hacerlo (no mid-stretch, no restWouldOverflow,
+    // no short-stretch forzado). Dura, pero no por encima de
+    // restWouldOverflow (max_rest sigue siendo prioritario).
+    const budgetExceeded =
+      workDaysPlanned >= monthlyWorkDayBudget &&
+      stretchDay === 0 &&
+      restDay < convention.max_rest_days &&
+      !restWouldOverflow
+
     let decision: 'work' | 'rest'
     if (stretchDay >= maxS) {
       decision = 'rest'
@@ -567,6 +588,8 @@ function generatePersonalPlan(
     } else if (stretchDay === 0 && restDay < minR) {
       decision = 'rest'
     } else if (shortStretchForced) {
+      decision = 'rest'
+    } else if (budgetExceeded) {
       decision = 'rest'
     } else if (restWouldOverflow) {
       // Prioridad del usuario: preferimos work antes que F sintético.
@@ -602,6 +625,7 @@ function generatePersonalPlan(
     if (decision === 'work') {
       stretchDay = stretchDay >= 1 ? stretchDay + 1 : 1
       restDay = 0
+      workDaysPlanned += 1
     } else {
       if (stretchDay > 0) {
         lastStretchLen = stretchDay
@@ -2203,9 +2227,33 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
     { length: N },
     () => ({ morning: 0, afternoon: 0, night: 0, partido: 0 }),
   )
+
+  // Budget anual de días de trabajo por empleado. Se prorratea las
+  // horas anuales (1783h = ~223 días a 8h) por fracción del año que
+  // cubre el fin de este mes. Si el empleado ya trabajó esos días o
+  // más en meses previos, budget 0 → fase 2 preferirá rest siempre
+  // que no rompa reglas duras. Sin annualWorkHours no hay límite.
+  const monthlyBudgetByEmp = new Map<string, number>()
+  if (input.annualWorkHours && input.annualWorkHours > 0) {
+    const [yy, mm] = input.monthISO.split('-').map(Number)
+    const endOfMonth = new Date(Date.UTC(yy, mm, 0))
+    const startOfYear = new Date(Date.UTC(yy, 0, 1))
+    const endOfYear = new Date(Date.UTC(yy, 11, 31))
+    const dayOfYearEnd = Math.round((endOfMonth.getTime() - startOfYear.getTime()) / 86400000) + 1
+    const daysInYear = Math.round((endOfYear.getTime() - startOfYear.getTime()) / 86400000) + 1
+    const targetAnnualDays = input.annualWorkHours / HOURS_PER_SHIFT
+    const expectedDaysByEnd = targetAnnualDays * (dayOfYearEnd / daysInYear)
+    const prior = input.priorAnnualWorkDaysByEmp ?? {}
+    for (const e of input.employees) {
+      const budget = expectedDaysByEnd - (prior[e.id] ?? 0)
+      monthlyBudgetByEmp.set(e.id, Math.max(0, budget))
+    }
+  }
+
   for (const e of empOrder) {
     const fixed = fixedByEmp.get(e.id)!
     const baseCarry = carry.get(e.id)!
+    const budget = monthlyBudgetByEmp.get(e.id) ?? Infinity
     let bestPlan: PlanState[] | null = null
     let bestScore = Infinity
     // Para frescos probamos distintos `delayDays` (rest forzado al
@@ -2236,7 +2284,7 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
           : convention.max_rest_days
       if (baseCarry.consecutiveOff + delay > maxR) continue
       for (const cap of firstStretchCaps) {
-        const plan = generatePersonalPlan(e, baseCarry, fixed, convention, delay, cap, empHolidayBudget)
+        const plan = generatePersonalPlan(e, baseCarry, fixed, convention, delay, cap, empHolidayBudget, budget)
         if (!validatePlan(plan, baseCarry, convention)) continue
         const sc = planScore(plan, e, coverByShiftSoFar, workCountSoFar, demand, convention)
         if (sc < bestScore) {
@@ -2246,7 +2294,7 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
       }
     }
     if (!bestPlan) {
-      bestPlan = generatePersonalPlan(e, baseCarry, fixed, convention, 0, IDEAL_STRETCH, empHolidayBudget)
+      bestPlan = generatePersonalPlan(e, baseCarry, fixed, convention, 0, IDEAL_STRETCH, empHolidayBudget, budget)
     }
     plans.set(e.id, bestPlan)
     const empShifts = (e.shifts ?? ['morning', 'afternoon']) as WorkShift[]

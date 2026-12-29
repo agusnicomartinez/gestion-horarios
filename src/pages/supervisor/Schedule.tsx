@@ -327,7 +327,11 @@ export default function SupervisorSchedule() {
       // de cero cada regeneración y un polivalente puede acumular todas
       // las tardes al cierre del año.
       const shiftHistoryByEmp: Record<string, Partial<Record<'morning'|'afternoon'|'night'|'partido', number>>> = {}
-      for (const emp of employees) shiftHistoryByEmp[emp.id] = {}
+      const priorAnnualWorkDaysByEmp: Record<string, number> = {}
+      for (const emp of employees) {
+        shiftHistoryByEmp[emp.id] = {}
+        priorAnnualWorkDaysByEmp[emp.id] = 0
+      }
       for (const en of allEntries) {
         if (en.date < yearStart || en.date > yearEnd) continue
         if (en.date >= monthStart && en.date <= monthEnd) continue
@@ -336,6 +340,7 @@ export default function SupervisorSchedule() {
             en.shift === 'night' || en.shift === 'partido') {
           const h = shiftHistoryByEmp[en.employee_id]
           h[en.shift] = (h[en.shift] ?? 0) + 1
+          priorAnnualWorkDaysByEmp[en.employee_id] += 1
         }
       }
 
@@ -423,6 +428,7 @@ export default function SupervisorSchedule() {
           holidayStatsByEmp,
           holidaysBudgetByEmp,
           shiftHistoryByEmp,
+          priorAnnualWorkDaysByEmp,
           partialFromDate: partial ? fromDate : undefined,
           priorWorkCountsByEmp,
           priorWeekendOffEmps,
