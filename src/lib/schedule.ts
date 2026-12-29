@@ -70,6 +70,11 @@ export interface GenerateInput {
   morningSlotsPerDay?: Record<string, number>
   carryOver?: Record<string, Shift[]>
   annualWorkHours?: number
+  /** Días no laborables del año (vacaciones + personales + festivos
+   *  configurados). Se usa para calcular el target diario como
+   *  annualWorkHours / (365 - annualNonWorkingDays). Si no se pasa,
+   *  cae a annualWorkHours/12 (comportamiento legacy). */
+  annualNonWorkingDays?: number
   coverage?: {
     morning: { min: number; max: number | null }
     afternoon: { min: number; max: number | null }
@@ -459,7 +464,7 @@ function generatePersonalPlan(
   convention: ConventionSettings,
   delayDays: number,
   firstStretchCap: number = IDEAL_STRETCH,
-  holidaysAvailable: number = 0,
+  _holidaysAvailable: number = 0,
 ): PlanState[] {
   const N = fixed.length
   const plan: PlanState[] = new Array(N)
@@ -468,8 +473,8 @@ function generatePersonalPlan(
   let lastStretchLen = carry.lastStretchLength
   let delayLeft = stretchDay > 0 ? 0 : delayDays
   let isFirstStretch = carry.stretchDay === 0
-  let holidaysUsed = 0
   void emp
+  void _holidaysAvailable
 
   for (let d = 0; d < N; d++) {
     if (fixed[d] !== null) {
@@ -513,7 +518,7 @@ function generatePersonalPlan(
       if (futureRest > maxR) restWouldOverflow = true
     }
 
-    let decision: 'work' | 'rest' | 'holiday-synthetic'
+    let decision: 'work' | 'rest'
     if (stretchDay >= maxS) {
       decision = 'rest'
     } else if (stretchDay >= 1 && stretchDay < convention.min_consecutive_work_days) {
@@ -521,18 +526,11 @@ function generatePersonalPlan(
     } else if (stretchDay === 0 && restDay < minR) {
       decision = 'rest'
     } else if (restWouldOverflow) {
-      // Si el empleado tiene festivos anuales disponibles, los usamos
-      // como colchón: F es un día no trabajado igual que vacaciones
-      // pero NO suma al conteo de rest consecutivo de la regla max_rest.
-      // Efectivamente resetea el contador. Así el algoritmo puede dar
-      // F en lugar de forzar un work que terminaría en short-stretch.
-      // Si no hay budget, fallback a trabajar.
-      if (holidaysAvailable - holidaysUsed > 0) {
-        decision = 'holiday-synthetic'
-        holidaysUsed += 1
-      } else {
-        decision = 'work'
-      }
+      // Prioridad del usuario: preferimos work antes que F sintético.
+      // F queda sólo para feriados oficiales cargados en el calendario.
+      // Si work causa over-cover ese día, lo absorbe el post-pass
+      // collapseOverCover; over-cover es prioridad #5.
+      decision = 'work'
     } else if (stretchDay === 0 && restDay >= maxR) {
       // Forzado a empezar aunque luego rompa stretch — el max rest gana.
       decision = 'work'
@@ -560,18 +558,6 @@ function generatePersonalPlan(
     plan[d] = decision
     if (decision === 'work') {
       stretchDay = stretchDay >= 1 ? stretchDay + 1 : 1
-      restDay = 0
-    } else if (decision === 'holiday-synthetic') {
-      // Festivo sintético: es un día no trabajado (igual que vacaciones)
-      // pero NO cuenta para la regla de max_rest consecutivo. Corta el
-      // stretch como un rest normal pero resetea el contador de rest,
-      // permitiendo que el empleado "siga" como si no hubiese acumulado
-      // descanso.
-      if (stretchDay > 0) {
-        lastStretchLen = stretchDay
-        stretchDay = 0
-        isFirstStretch = false
-      }
       restDay = 0
     } else {
       if (stretchDay > 0) {
@@ -2255,7 +2241,14 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
 
   // Control de horas anuales (warning blando)
   if (input.annualWorkHours && input.annualWorkHours > 0) {
-    const monthlyBaseline = input.annualWorkHours / 12
+    // Target DIARIO = horas anuales / días laborables del año.
+    // Los días no laborables (vacaciones + personales + festivos
+    // oficiales) se descuentan del año porque las horas anuales
+    // típicamente ya INCLUYEN la paga de esos días (1783h en España
+    // incluye vacaciones).
+    const annualNonWork = input.annualNonWorkingDays ?? 0
+    const annualWorkDays = Math.max(1, 365 - annualNonWork)
+    const dailyTarget = input.annualWorkHours / annualWorkDays
     // Para regeneración parcial: el mes completo sigue siendo el mes
     // calendario, no sólo el rango generado.
     const monthDays = allMonthDays.length
@@ -2271,8 +2264,13 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
             x.shift === 'personal' ||
             x.shift === 'sick'),
       ).length
-      const adjustedTarget =
-        monthlyBaseline * ((monthDays - offRequestDays) / monthDays)
+      // Target del mes = target diario × días esperados de work.
+      // Los festivos oficiales del mes cuentan como "esperados off"
+      // (si el empleado los trabaja, deviation será positiva y refleja
+      // horas extras). Los off-request del empleado reducen más el
+      // target.
+      const expectedWorkDays = monthDays - offRequestDays
+      const adjustedTarget = dailyTarget * expectedWorkDays
       const deviation = workedHours - adjustedTarget
       if (Math.abs(deviation) > HOURS_TOLERANCE) {
         violations.push({

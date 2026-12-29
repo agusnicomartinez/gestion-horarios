@@ -393,6 +393,10 @@ export default function SupervisorSchedule() {
           holidays,
           carryOver,
           annualWorkHours: settings.annual_work_hours,
+          annualNonWorkingDays:
+            (settings.vacation_days_per_year ?? 0) +
+            (settings.personal_days_per_year ?? 0) +
+            (settings.holiday_days_per_year ?? 0),
           coverage: cat.coverage,
           coverageOverrides: catOverrides,
           convention: settings.convention,
