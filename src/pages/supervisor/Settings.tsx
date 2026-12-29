@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { Link } from 'react-router-dom'
+import { Trash2 } from 'lucide-react'
 import { db, DEFAULT_CONVENTION } from '../../lib/db'
 import type {
   Category,
@@ -471,7 +472,14 @@ export default function Settings() {
                 </div>
                 <div className="actions">
                   <button className="link" onClick={() => onRenameDept(d)}>Renombrar</button>
-                  <button className="link danger" onClick={() => onDeleteDept(d)}>Eliminar</button>
+                  <button
+                    className="ghost danger icon-only"
+                    onClick={() => onDeleteDept(d)}
+                    title="Eliminar departamento"
+                    aria-label="Eliminar departamento"
+                  >
+                    <Trash2 size={16} />
+                  </button>
                 </div>
               </li>
             )
@@ -577,7 +585,14 @@ export default function Settings() {
                 </div>
                 <div className="actions">
                   <button className="link" onClick={() => onRenameCat(c)}>Renombrar</button>
-                  <button className="link danger" onClick={() => onDeleteCat(c)}>Eliminar</button>
+                  <button
+                    className="ghost danger icon-only"
+                    onClick={() => onDeleteCat(c)}
+                    title="Eliminar categoría"
+                    aria-label="Eliminar categoría"
+                  >
+                    <Trash2 size={16} />
+                  </button>
                 </div>
               </li>
             )
@@ -648,7 +663,14 @@ export default function Settings() {
                               <strong>{h.date}</strong>
                               <div className="muted small">{h.description || '—'}</div>
                             </div>
-                            <button className="link danger" onClick={() => onRemoveHoliday(h.id)}>Eliminar</button>
+                            <button
+                              className="ghost danger icon-only"
+                              onClick={() => onRemoveHoliday(h.id)}
+                              title="Eliminar festivo"
+                              aria-label="Eliminar festivo"
+                            >
+                              <Trash2 size={16} />
+                            </button>
                           </li>
                         ))}
                       </ul>
@@ -657,10 +679,22 @@ export default function Settings() {
                 })
               )}
 
-              <hr style={{ border: 'none', borderTop: '1px solid rgba(255,255,255,0.08)', margin: '1rem 0 0.75rem' }} />
+              <hr style={{ border: 'none', borderTop: '1px solid var(--border-strong)', margin: '1rem 0 0.75rem' }} />
 
-              <details style={{ marginBottom: '0.5rem' }}>
-                <summary style={{ cursor: 'pointer', padding: '0.25rem 0', fontWeight: 500 }}>
+              {/* Añadir manual (inline, acción frecuente) */}
+              <form onSubmit={onAddHoliday} className="inline-form">
+                <input type="date" value={newDate} onChange={(e) => setNewDate(e.target.value)} required />
+                <input
+                  placeholder="Descripción"
+                  value={newDescription}
+                  onChange={(e) => setNewDescription(e.target.value)}
+                />
+                <button type="submit" className="ghost">+ Añadir festivo</button>
+              </form>
+
+              {/* Importar (acción infrecuente, trae preview — colapsado) */}
+              <details style={{ marginTop: '0.5rem' }}>
+                <summary style={{ cursor: 'pointer', padding: '0.25rem 0', color: 'var(--text-muted)' }}>
                   Importar festivos oficiales del año
                 </summary>
                 <div style={{ paddingLeft: '1rem', marginTop: '0.5rem' }}>
@@ -677,12 +711,12 @@ export default function Settings() {
                       onChange={(e) => setImportYear(Number(e.target.value))}
                       style={{ width: 90 }}
                     />
-                    <button type="button" onClick={onPreviewImport} disabled={importBusy}>
+                    <button type="button" className="ghost" onClick={onPreviewImport} disabled={importBusy}>
                       {importBusy ? 'Cargando…' : 'Importar España (Cataluña)'}
                     </button>
                   </div>
                   {importError && (
-                    <div className="muted small" style={{ color: 'crimson', marginTop: '0.5rem' }}>
+                    <div className="muted small" style={{ color: 'var(--danger)', marginTop: '0.5rem' }}>
                       Error: {importError}
                     </div>
                   )}
@@ -691,8 +725,8 @@ export default function Settings() {
                       style={{
                         marginTop: '0.75rem',
                         padding: '0.75rem',
-                        background: 'rgba(255,255,255,0.03)',
-                        borderRadius: '6px',
+                        background: 'var(--surface-2)',
+                        borderRadius: 'var(--radius-md)',
                       }}
                     >
                       <div className="muted small">
@@ -717,29 +751,12 @@ export default function Settings() {
                         <button type="button" onClick={onConfirmImport} disabled={importBusy}>
                           Confirmar e importar
                         </button>
-                        <button type="button" className="link" onClick={() => setImportPreview(null)}>
+                        <button type="button" className="ghost" onClick={() => setImportPreview(null)}>
                           Cancelar
                         </button>
                       </div>
                     </div>
                   )}
-                </div>
-              </details>
-
-              <details>
-                <summary style={{ cursor: 'pointer', padding: '0.25rem 0', fontWeight: 500 }}>
-                  Añadir festivo manualmente
-                </summary>
-                <div style={{ paddingLeft: '1rem', marginTop: '0.5rem' }}>
-                  <form onSubmit={onAddHoliday} className="inline-form">
-                    <input type="date" value={newDate} onChange={(e) => setNewDate(e.target.value)} required />
-                    <input
-                      placeholder="Descripción"
-                      value={newDescription}
-                      onChange={(e) => setNewDescription(e.target.value)}
-                    />
-                    <button type="submit">+ Añadir</button>
-                  </form>
                 </div>
               </details>
             </>

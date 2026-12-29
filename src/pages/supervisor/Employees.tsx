@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { Trash2 } from 'lucide-react'
 import { db } from '../../lib/db'
 import type { Category, Department, Employee, WorkShift } from '../../types/database'
 
@@ -97,8 +98,13 @@ export default function Employees() {
               <button className="link" onClick={() => { setEditing(e); setShowForm(true) }}>
                 Editar
               </button>
-              <button className="link danger" onClick={() => onDelete(e)}>
-                Eliminar
+              <button
+                className="ghost danger icon-only"
+                onClick={() => onDelete(e)}
+                title="Eliminar empleado"
+                aria-label="Eliminar empleado"
+              >
+                <Trash2 size={16} />
               </button>
             </div>
           </li>
