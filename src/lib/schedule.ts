@@ -64,8 +64,10 @@ const COORDINATION_MAX_PASSES = 20
 /** Umbral de desbalance por turno: si un polivalente acumula más días
  *  de un shift que el min del pool por este margen, el balance pisa
  *  continuidad y mid-stretch. Mantiene continuidad cuando el reparto
- *  está relativamente parejo. */
-const BALANCE_GAP = 8
+ *  está relativamente parejo. Se compara contra totalByShift, que se
+ *  inicializa con el acumulado de los meses previos del mismo año
+ *  (ver shiftHistoryByEmp en el input). */
+const BALANCE_GAP = 3
 
 export interface GenerateInput {
   monthISO: string
@@ -123,6 +125,12 @@ export interface GenerateInput {
    *  off) en los días previos al corte. Si incluye al empleado, no se le
    *  intentará asignar otro WO sintético en el rango restante. */
   priorWeekendOffEmps?: string[]
+  /** Totales por turno (morning/afternoon/…) ya trabajados por cada
+   *  empleado en lo que va del año (meses previos al que se genera).
+   *  Se usa para que el balance con gatillo funcione contra el
+   *  acumulado anual, no solo intra-mes. Sin este dato el reparto se
+   *  reinicia cada mes y un polivalente puede acumular todas las T. */
+  shiftHistoryByEmp?: Record<string, Partial<Record<WorkShift, number>>>
 }
 
 const DEFAULT_COVERAGE = {
@@ -432,6 +440,10 @@ interface PlanContext {
    *  (regeneración parcial). Si incluye al empleado, se considera que
    *  ya tiene WO del mes y no se emite aviso 'no-weekend-rest'. */
   priorWeekendOffEmps?: Set<string>
+  /** Acumulado por turno del año en curso, hasta antes de este mes.
+   *  Se usa para que el balance con gatillo mida el desbalance anual
+   *  y no solo intra-mes. */
+  shiftHistoryByEmp?: Record<string, Partial<Record<WorkShift, number>>>
 }
 
 function planIsWork(s: PlanState | undefined): boolean {
@@ -1482,10 +1494,18 @@ function assignShifts(
     const c = ctx.carry.get(e.id)!
     lastWorkShift.set(e.id, isWorkShift(c.lastShift) ? c.lastShift : 'off')
   }
-  // Totales por turno para balance.
+  // Totales por turno para balance. Se inicializa con el acumulado del
+  // año en curso (meses previos) si viene en el contexto, para que el
+  // balance con gatillo trabaje contra el acumulado anual.
   const totalByShift = new Map<string, Record<WorkShift, number>>()
   for (const e of employees) {
-    totalByShift.set(e.id, { morning: 0, afternoon: 0, night: 0, partido: 0 })
+    const hist = ctx.shiftHistoryByEmp?.[e.id] ?? {}
+    totalByShift.set(e.id, {
+      morning: hist.morning ?? 0,
+      afternoon: hist.afternoon ?? 0,
+      night: hist.night ?? 0,
+      partido: hist.partido ?? 0,
+    })
   }
   // Stretch tracking dentro del mes para violations.
   const stretchDay = new Map<string, number>()
@@ -2086,6 +2106,7 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
       plans: plansFixed,
       weekendIdx: new Map(),
       carry,
+      shiftHistoryByEmp: input.shiftHistoryByEmp,
     }
     const phase3R = assignShifts(
       ctxR,
@@ -2249,6 +2270,7 @@ export function generateSchedule(input: GenerateInput): GenerateOutput {
     weekendIdx,
     carry,
     priorWeekendOffEmps: priorWO,
+    shiftHistoryByEmp: input.shiftHistoryByEmp,
   }
   coordinatePlans(ctx, input.employees)
 

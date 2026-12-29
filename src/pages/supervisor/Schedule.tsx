@@ -320,6 +320,25 @@ export default function SupervisorSchedule() {
         )
       }
 
+      // Acumulado anual por turno para el balance con gatillo: cuenta
+      // morning/afternoon/night/partido ya asignados en lo que va del año,
+      // excluyendo el mes que vamos a generar. Incluye drafts porque son
+      // lo que el usuario ve en pantalla; si no, el balance se re-arranca
+      // de cero cada regeneración y un polivalente puede acumular todas
+      // las tardes al cierre del año.
+      const shiftHistoryByEmp: Record<string, Partial<Record<'morning'|'afternoon'|'night'|'partido', number>>> = {}
+      for (const emp of employees) shiftHistoryByEmp[emp.id] = {}
+      for (const en of allEntries) {
+        if (en.date < yearStart || en.date > yearEnd) continue
+        if (en.date >= monthStart && en.date <= monthEnd) continue
+        if (shiftHistoryByEmp[en.employee_id] === undefined) continue
+        if (en.shift === 'morning' || en.shift === 'afternoon' ||
+            en.shift === 'night' || en.shift === 'partido') {
+          const h = shiftHistoryByEmp[en.employee_id]
+          h[en.shift] = (h[en.shift] ?? 0) + 1
+        }
+      }
+
       // Run the generator once per category so each one uses its own
       // coverage config (M/T/N/P). Merge the resulting entries. When
       // the user scoped the view to a single category, only that one
@@ -403,6 +422,7 @@ export default function SupervisorSchedule() {
           workingDays: cat.working_days ?? 'all',
           holidayStatsByEmp,
           holidaysBudgetByEmp,
+          shiftHistoryByEmp,
           partialFromDate: partial ? fromDate : undefined,
           priorWorkCountsByEmp,
           priorWeekendOffEmps,
