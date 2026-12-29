@@ -25,6 +25,7 @@ export default function Settings() {
   const [importPreview, setImportPreview] = useState<Array<{ date: string; name: string }> | null>(null)
   const [importBusy, setImportBusy] = useState(false)
   const [importError, setImportError] = useState<string | null>(null)
+  const [viewYear, setViewYear] = useState<number | 'all'>(new Date().getFullYear())
   const [departments, setDepartments] = useState<Department[]>([])
   const [categories, setCategories] = useState<Category[]>([])
   const [newDeptName, setNewDeptName] = useState('')
@@ -644,18 +645,59 @@ export default function Settings() {
           />
           <button type="submit">+ Añadir manual</button>
         </form>
-        <ul className="list">
-          {holidays.length === 0 && <li className="muted">Sin festivos cargados.</li>}
-          {holidays.map((h) => (
-            <li key={h.id} className="row">
-              <div>
-                <strong>{h.date}</strong>
-                <div className="muted small">{h.description || '—'}</div>
+        {(() => {
+          const years = [...new Set(holidays.map((h) => Number(h.date.slice(0, 4))))].sort((a, b) => b - a)
+          const filtered = viewYear === 'all'
+            ? holidays
+            : holidays.filter((h) => h.date.startsWith(String(viewYear)))
+          const byYear = new Map<number, PublicHoliday[]>()
+          for (const h of filtered) {
+            const y = Number(h.date.slice(0, 4))
+            if (!byYear.has(y)) byYear.set(y, [])
+            byYear.get(y)!.push(h)
+          }
+          const sortedYears = [...byYear.keys()].sort((a, b) => b - a)
+          return (
+            <div style={{ marginTop: '0.75rem' }}>
+              <div className="inline-form" style={{ marginBottom: '0.5rem' }}>
+                <label>Ver año:</label>
+                <select
+                  value={viewYear}
+                  onChange={(e) => setViewYear(e.target.value === 'all' ? 'all' : Number(e.target.value))}
+                >
+                  {years.map((y) => (
+                    <option key={y} value={y}>{y} ({holidays.filter((h) => h.date.startsWith(String(y))).length})</option>
+                  ))}
+                  <option value="all">Todos ({holidays.length})</option>
+                </select>
+                {holidays.length === 0 && <span className="muted small">Sin festivos cargados.</span>}
               </div>
-              <button className="link danger" onClick={() => onRemoveHoliday(h.id)}>Eliminar</button>
-            </li>
-          ))}
-        </ul>
+              {sortedYears.map((year) => {
+                const list = byYear.get(year)!
+                return (
+                  <div key={year} style={{ marginBottom: '0.75rem' }}>
+                    {viewYear === 'all' && (
+                      <h3 style={{ margin: '0.5rem 0 0.25rem', fontSize: '0.95rem' }}>
+                        {year} <span className="muted small">({list.length})</span>
+                      </h3>
+                    )}
+                    <ul className="list">
+                      {list.map((h) => (
+                        <li key={h.id} className="row">
+                          <div>
+                            <strong>{h.date}</strong>
+                            <div className="muted small">{h.description || '—'}</div>
+                          </div>
+                          <button className="link danger" onClick={() => onRemoveHoliday(h.id)}>Eliminar</button>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )
+              })}
+            </div>
+          )
+        })()}
       </div>
 
       <div className="card">
