@@ -21,6 +21,10 @@ export default function Settings() {
   const [savingSettings, setSavingSettings] = useState(false)
   const [newDate, setNewDate] = useState('')
   const [newDescription, setNewDescription] = useState('')
+  const [importYear, setImportYear] = useState<number>(new Date().getFullYear())
+  const [importPreview, setImportPreview] = useState<Array<{ date: string; name: string }> | null>(null)
+  const [importBusy, setImportBusy] = useState(false)
+  const [importError, setImportError] = useState<string | null>(null)
   const [departments, setDepartments] = useState<Department[]>([])
   const [categories, setCategories] = useState<Category[]>([])
   const [newDeptName, setNewDeptName] = useState('')
@@ -212,6 +216,63 @@ export default function Settings() {
   async function onRemoveHoliday(id: string) {
     await db.publicHolidays.remove(id)
     reload()
+  }
+
+  /** Importa festivos oficiales de España (nacionales + Cataluña) desde
+   *  date.nager.at. Agrega "La Mercè" de Barcelona (24-sep), que es
+   *  municipal y no suele estar en la API. */
+  async function onPreviewImport() {
+    setImportBusy(true)
+    setImportError(null)
+    setImportPreview(null)
+    try {
+      const resp = await fetch(`https://date.nager.at/api/v3/PublicHolidays/${importYear}/ES`)
+      if (!resp.ok) throw new Error(`API respondió ${resp.status}`)
+      type ApiHoliday = {
+        date: string
+        localName: string
+        name: string
+        global: boolean
+        counties: string[] | null
+      }
+      const data: ApiHoliday[] = await resp.json()
+      const filtered = data.filter(
+        (h) => h.global || (h.counties ?? []).includes('ES-CT'),
+      )
+      // Agregar La Mercè (festivo local Barcelona).
+      const merce = `${importYear}-09-24`
+      if (!filtered.some((h) => h.date === merce)) {
+        filtered.push({ date: merce, localName: 'La Mercè', name: 'La Mercè', global: false, counties: ['ES-CT'] })
+      }
+      // Dedupe + sort.
+      const uniq = new Map<string, { date: string; name: string }>()
+      for (const h of filtered) uniq.set(h.date, { date: h.date, name: h.localName })
+      const list = [...uniq.values()].sort((a, b) => a.date.localeCompare(b.date))
+      setImportPreview(list)
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setImportBusy(false)
+    }
+  }
+
+  async function onConfirmImport() {
+    if (!importPreview) return
+    setImportBusy(true)
+    try {
+      const existingDates = new Set(holidays.map((h) => h.date))
+      let added = 0
+      for (const h of importPreview) {
+        if (existingDates.has(h.date)) continue
+        await db.publicHolidays.insert({ date: h.date, description: h.name })
+        added++
+      }
+      setImportPreview(null)
+      await reload()
+      alert(`${added} festivo(s) nuevo(s) importado(s). ${importPreview.length - added} ya estaban cargado(s).`)
+    } finally {
+      setImportBusy(false)
+    }
   }
 
   if (!settings) return <p>Cargando...</p>
@@ -525,14 +586,63 @@ export default function Settings() {
 
       <div className="card">
         <h2>Festivos</h2>
-        <form onSubmit={onAddHoliday} className="inline-form">
+        <div className="inline-form" style={{ marginBottom: '0.5rem' }}>
+          <label>Importar año:</label>
+          <input
+            type="number"
+            min={2020}
+            max={2050}
+            value={importYear}
+            onChange={(e) => setImportYear(Number(e.target.value))}
+            style={{ width: 90 }}
+          />
+          <button type="button" onClick={onPreviewImport} disabled={importBusy}>
+            {importBusy ? 'Cargando…' : 'Importar España (Cataluña)'}
+          </button>
+        </div>
+        {importError && (
+          <div className="muted small" style={{ color: 'crimson' }}>
+            Error importando: {importError}. Verificá tu conexión e intentá de nuevo.
+          </div>
+        )}
+        {importPreview && (
+          <div className="card" style={{ background: 'rgba(0,0,0,0.04)' }}>
+            <div className="muted small">
+              Vista previa — {importPreview.length} festivos para {importYear}:
+            </div>
+            <ul className="list" style={{ maxHeight: 200, overflow: 'auto' }}>
+              {importPreview.map((h) => {
+                const existing = holidays.some((x) => x.date === h.date)
+                return (
+                  <li key={h.date} className="row">
+                    <div>
+                      <strong>{h.date}</strong>
+                      <div className="muted small">
+                        {h.name} {existing && <em>(ya cargado)</em>}
+                      </div>
+                    </div>
+                  </li>
+                )
+              })}
+            </ul>
+            <div className="actions">
+              <button type="button" onClick={onConfirmImport} disabled={importBusy}>
+                Confirmar e importar
+              </button>
+              <button type="button" className="link" onClick={() => setImportPreview(null)}>
+                Cancelar
+              </button>
+            </div>
+          </div>
+        )}
+        <form onSubmit={onAddHoliday} className="inline-form" style={{ marginTop: '0.75rem' }}>
           <input type="date" value={newDate} onChange={(e) => setNewDate(e.target.value)} required />
           <input
             placeholder="Descripción"
             value={newDescription}
             onChange={(e) => setNewDescription(e.target.value)}
           />
-          <button type="submit">+ Añadir</button>
+          <button type="submit">+ Añadir manual</button>
         </form>
         <ul className="list">
           {holidays.length === 0 && <li className="muted">Sin festivos cargados.</li>}
